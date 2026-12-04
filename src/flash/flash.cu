@@ -374,23 +374,33 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
         gemv_w8_rows(w, x, ldx, y, ldy, m, st);
         return;
     }
+    const bool two_stages = smem_limit_ < RQ_SMEM;
     if (!rq_attr_) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<4>()));
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3>()));
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<2>()));
-        CUDA_CHECK(cudaDeviceGetAttribute(&rq_sms_, cudaDevAttrMultiProcessorCount, dev_));
+        if (two_stages) {
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3, 2>()));
+        } else {
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<4>()));
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3>()));
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<2>()));
+            CUDA_CHECK(cudaDeviceGetAttribute(&rq_sms_, cudaDevAttrMultiProcessorCount, dev_));
+        }
+        rq_attr_ = true;
     }
-    rq_attr_ = true;
     int8_t* xq = reinterpret_cast<int8_t*>(pfact_);
     float2* xs = reinterpret_cast<float2*>(xq + (size_t)m * w.k);
     lend_use(xq, need, "row GEMM workspace (pfact_)");
     k_x_to_r8<<<m, w.k / 16, 0, st>>>(x, ldx, w.k, xq, xs);
+    if (two_stages) {
+        k_rows_qt<3, 2><<<dim3((m + RQ_TB - 1) / RQ_TB, (w.n + 95) / 96), 256, rq_smem<3, 2>(), st>>>(
+            w.q, w.s, w.k, w.n, xq, xs, y, ldy, m);
+        return;
+    }
     // weight-block width ([fp-rq]): TA weight tiles per warp (32 TA rows per block, one block per SM). Model: waves x
     // wave time, a wave of TA-blocks ~ TA + 0.75 units (fit 5504 x 2560, 512 rows: 42.9 / 35.5 / 25.0 us per wave for
     // TA 4 / 3 / 2). A narrower block only when the model gains >= 5 % and m >= 128 (m < 128 is slower for every TA,
-    // repeated clamped rows). Checked against the measured winner of every rows8 shape (tools/mb/mb_rows_sweep.sh, N 528
+    // repeated clamped rows). Checked against the measured winner of every rows8 shape (tools/mb/mb_rows_sweep.sh, N ROUTER_ROWS
     // / 2560 / 5120 / 5504 / 7168 / 8240, m 64-2048): it picks the fastest TA or keeps TA 4
-    // everywhere, e.g. router N 528 at 512 rows 41.1 -> 24.2 us (TA 2), 3-card dn_in 127.2 -> 105.4 us (TA 3). Outputs
+    // everywhere, e.g. router N ROUTER_ROWS at 512 rows 41.1 -> 24.2 us (TA 2), 3-card dn_in 127.2 -> 105.4 us (TA 3). Outputs
     // are bit-identical for every TA. FLASH_RQ_TA = 2 / 3 / 4 forces one (0: pick)
     static const int ta_env = env_int("FLASH_RQ_TA", 0);
     const int tb = (m + RQ_TB - 1) / RQ_TB;
@@ -526,7 +536,9 @@ std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
     // hold 4 ranks, k_idx_select gathers kMaxTp ranks' keys)
     if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
         throw std::runtime_error("flash: 1 (pipeline stage), 2 to 4 tensor-parallel ranks and as many expert-group weights expected");
-    static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
+    static_assert(NQ % 2 == 0 && LNV % 2 == 0 && LNV % LNK == 0, "head splits over two cards");
+    if (NQ % ngpu != 0 || LNV % ngpu != 0)
+        throw std::runtime_error("flash: selected GPU count does not divide the model's attention heads");
     static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
     // expert groups (e * 5 + g, e = 0..512 with 512 the shared expert) spread by a largest-deficit interleave in
     // proportion to the weights: consecutive groups of one expert land on different cards (per-token balance)
@@ -866,6 +878,7 @@ static YarnTab yarn_table(double factor) {
 
 Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p), dev_(device), max_ctx_(max_ctx), comm_(comm) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    smem_limit_ = qe_shared_memory_limit();
     gctx_ = green_ctx_for(dev_, &gsms_);  // (TP ranks sharing this card: its SM share; else null)
     mkstream(&st_, cudaStreamNonBlocking, 0);
     if (const double yf = yarn_factor(); yf > 0) {
@@ -912,7 +925,8 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     if (!p_.pp() || dev_first_) qe_wd_init(wdid_, dev_);
     qe_wd_stream(wdid_, dev_, (void*)st_);
     gemv_workspace_init();
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TA_SMEM));
+    if (TA_SMEM <= smem_limit_)
+        CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TA_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
@@ -926,7 +940,6 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     ctr_.epoch = (unsigned*)dalloc(4);
     comm_bind_ll_scrub(ctr_, comm_, p_.rank);
     ctr_.ready = (unsigned*)dalloc(4096 * 4);
-    CUDA_CHECK(cudaFuncSetAttribute(k_dn_rec, cudaFuncAttributeMaxDynamicSharedMemorySize, (128 * 128 + 256) * 4));
 }
 
 // test hook FLASH_TEST_VRAM_HOG_MB=n: after load every card allocates all its free memory but n MB and keeps it (a
@@ -1291,11 +1304,11 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         // MoE
         static const bool r8 = env_int("FLASH_ROUTER8", 1);
         if (r8)
-            L.router8 = load_w8(528, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
+            L.router8 = load_w8(ROUTER_ROWS, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
                                          {B(st, pre + "mlp.shared_expert_gate.weight"), H, 1, H, NE, 0}},
                                 this, A, st_);
         else
-            L.router = load_w16(528, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
+            L.router = load_w16(ROUTER_ROWS, H, {{B(st, pre + "mlp.gate.weight"), H, NE, H, 0, 0},
                                          {B(st, pre + "mlp.shared_expert_gate.weight"), H, 1, H, NE, 0}},
                                 this, A, st_);
         if (views() && li >= 0) {
@@ -1755,7 +1768,7 @@ void Worker::alloc_full(Layer& L) {
 // row sizes of the big-batch buffers (alloc_rows: R, hu, x, xh, part, y, rlog, pler; pfact_), see bt_buf
 std::vector<size_t> Worker::bt_row_bytes() {
     return {(size_t)RW * 4, (size_t)HC * HCD_ROWS * 4, (size_t)H * 2, (size_t)H * 2, (size_t)H * 4, (size_t)H * 4,
-            (size_t)4 * 528 * 4, (size_t)H * 2, (size_t)(TOPK + 1) * NGRP * GRP * 2};
+            (size_t)4 * ROUTER_ROWS * 4, (size_t)H * 2, (size_t)(TOPK + 1) * NGRP * GRP * 2};
 }
 // a batch-sized buffer of n rows of rb bytes: rows past pfbn_base_ are expert-cache slots between big batches
 // (bt_regs_, own memory up to pfbn_mid_), rows past pfbn_mid_ share the KV arrays' tails (al_*)
@@ -1811,7 +1824,7 @@ void Worker::alloc_rows(int n, Bufs& b, int nb) {
     b.ab = (bf16*)dalloc((size_t)n0 * outw_ * 2);
     b.part = (float*)bt_buf(n, (size_t)H * 4);
     b.y = (float*)bt_buf(n, (size_t)H * 4);
-    b.rlog = (float*)bt_buf(n, (size_t)4 * 528 * 4);
+    b.rlog = (float*)bt_buf(n, (size_t)4 * ROUTER_ROWS * 4);
     b.pler = (bf16*)bt_buf(n, (size_t)H * 2);
     b.pleh = (__half*)dalloc((size_t)n0 * H * 2);
     b.gsel = (int*)dalloc((size_t)n * TOPK * 4);
@@ -2053,8 +2066,11 @@ void Worker::alloc_state() {
         agq_x_ = (bf16*)dalloc((size_t)AC * H * 2);
         agq_r8_ = (int8_t*)dalloc((size_t)AC * H);
         agq_r8s_ = (float2*)dalloc((size_t)AC * (H / 128) * 8);
-        agq_rlog_ = (float*)dalloc((size_t)AC * 528 * 4);
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_q, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)RQ_SMEM));
+        agq_rlog_ = (float*)dalloc((size_t)AC * ROUTER_ROWS * 4);
+        if (RQ_SMEM > smem_limit_)
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3, 2>()));
+        else
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_q, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)RQ_SMEM));
     }
     // decode rows alias the prefill buffers (never live at the same time; every forward starts from the embedding),
     // except the decode-only ping-pong residuals
@@ -2174,19 +2190,26 @@ void Worker::alloc_state() {
     attn_split_ = env_int("FLASH_ATTN_SPLIT", 4);  // decode attention key splits (1: old kernel)
     attn_split_ = std::max(1, std::min(8, attn_split_));
     dec_k_ = env_int("FLASH_ATTN_DEC", 1);  // GQA-tile decode attention (0: tc2 / old)
+    if (QD_SMEM > smem_limit_ && std::count(comm_.dev, comm_.dev + p_.ngpu, dev_) > 1) {
+        // KV1 can occupy all SMs while waiting for the other rank's exchange on this card.
+        dec_k_ = false;
+    }
     if (!dec_k_ && env_int("FLASH_ATTN_CHUNK", 0) && p_.rank == 0)
         fprintf(stderr, "[flash] FLASH_ATTN_CHUNK=1 with FLASH_ATTN_DEC=0: decode attention is not batch-invariant (the chunked key "
                         "splits live in the default decode kernel)\n");
     dec_split_ = env_set("FLASH_ATTN_DSPLIT") ? std::max(1, std::min(8, env_int("FLASH_ATTN_DSPLIT", 8))) : 8;
     if (dec_k_) attn_split_ = std::max(attn_split_, dec_split_);
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
+    if (QD_SMEM <= smem_limit_)
+        CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM1));
     // 2 KV1 blocks per SM need the 100 KB carveout (1 block fits the 64 KB one): ask for it (review L1)
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
+    if (QD_SMEM <= smem_limit_)
+        CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM1));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true, 0, true>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
-    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    if (IS_SMEM <= smem_limit_)
+        CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_SMEM));
     if (attn_split_ > 1) attn_spl_ = (float*)dalloc((size_t)(attn_split_ - 1) * XROWS * NQ * (HD + 2) * 4);
     mtok_ = (int*)dalloc(pfbn_ * 4);
@@ -4083,8 +4106,8 @@ static void hcd_pf2(const HcW& w, const float* R, float* u, int m, float* ss, un
         if (v != 2 && v != 4) fprintf(stderr, "[flash] FLASH_HCD_KS=%d: only 2 (default) or 4 (old split); using 2\n", v);
         return v == 4 ? 4 : 2;
     }();
-    if (ksn == 4 || fu) k_hcd_pf2<1><<<dim3(3, HC * 4, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
-    else k_hcd_pf2<2><<<dim3(3, HC * 2, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
+    if (ksn == 4 || fu) k_hcd_pf2<1><<<dim3((HCD_ROWS / 16 + 6) / 7, HC * 4, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
+    else k_hcd_pf2<2><<<dim3((HCD_ROWS / 16 + 6) / 7, HC * 2, (m + 31) / 32), 224, 0, s>>>(w.fd.q, w.fd.s, R, u, m, ss, fu, fs);
 }
 
 // [qfn-tailpf] the next dense op's weights for the tail prefetch of the kernel before it (k_hcu / k_dn_out), single-sequence
@@ -4152,7 +4175,7 @@ void Worker::hc_read(const HcW& w, int m, bool inject) {
         if (hcs) {  // split by groups (no wave tail) + one mid kernel (h, rinv, inj once, not per hcu block)
             const float* yp = ypend_ ? y_ : nullptr;
             static const int hcx = env_int("FLASH_HCDX", 9);  // staged-x HC down from m rows (0: off)
-            if (hcx > 0 && m >= hcx)
+            if (HCD_ROWS / 16 % HCDX_TW == 0 && hcx > 0 && m >= hcx)
                 NT_LAUNCH(m, k_hcd_x, dim3(HC * HCD_GPS / HCD_GPW, HCD_ROWS / 16 / HCDX_TW), 32 * HCDX_TW, w.fd.q, w.fd.s, R_, hcp_, m, yp, inj_);
             else
             NT_LAUNCH(m, k_hcd_s, dim3(HCD_ROWS / 16, HC * HCD_GPS / HCD_GPW / 4), 128, w.fd.q, w.fd.s, R_, hcp_, m, yp, inj_);
@@ -4245,7 +4268,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
         k_dn_conv_d<<<(ch + 255) / 256, 256, 0, st_>>>(proj_, ld, ch, L.conv_w, L.conv_hist, L.conv_pend, posd_ + 1, cv, m, true);
         float* o = gates_;
         static const int cmin = env_int("FLASH_DN_CHUNK", 64);  // 0: sequential
-        if (cmin > 0 && m >= cmin) {  // chunked (WY) delta rule on tensor cores (dn_chunk.cu of the 27B engine)
+        if (cmin > 0 && m >= cmin && ::dn_chunk_supported()) {  // chunked (WY) delta rule on tensor cores (dn_chunk.cu of the 27B engine)
             // rows of a previous forward still pending: commit them first (m = 0: commit + state write only)
             k_dn_rec_d<<<dim3(vl, 16), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, L.S, L.rec_pend,
                                                        posd_ + 1, stepc_, o, 0, true);
@@ -4322,6 +4345,11 @@ void Worker::qd_kv1_decide() {
     if (qd_kv1_ >= 0) return;
     int same = 0;
     for (int g = 0; g < p_.ngpu; g++) same += comm_.dev[g] == dev_;
+    if (QD_SMEM > smem_limit_) {
+        qd_kv1_ = 1;
+        if (p_.rank == 0) fprintf(stderr, "[flash] KV1 attention layout required by the device shared memory limit\n");
+        return;
+    }
     qd_kv1_ = env_int("FLASH_QD_KV1", 1) != 0 && same == 1;
     if (p_.rank == 0 || same > 1) {
         int nb = 0;
@@ -4508,7 +4536,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 static const bool itc = env_int("FLASH_IDX_TC", 1);
                 if (itc && pf_ && ist)
                     k_idx_score_mma<<<dim3((lbmax + IT_BLK - 1) / IT_BLK, (mr + IT_ROWS - 1) / IT_ROWS), 256, IT_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
-                else if (ist && mr > 8)  // rows x blocks tiles: keys read once per 16 rows
+                else if (ist && mr > 8 && IS_SMEM <= smem_limit_)  // rows x blocks tiles: keys read once per 16 rows
                     k_idx_score_t<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, (mr + IS_ROWS - 1) / IS_ROWS), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else
                 k_idx_score<<<dim3((lbmax + 255) / 256, mr), 256, 0, st_>>>(L.ikb, iq, pp, p_, lbmax, iscore_, nullptr, rbcur_);
@@ -4568,7 +4596,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             static const bool tc_k = env_int("FLASH_ATTN_TC", 1);
             if (tc_k && !sel_on_ && mr > 8 && !dinv) {  // prefill chunk without block selection: tensor cores
                 static const int tcv = env_int("FLASH_ATTN_TC", 2);
-                if (tcv == 2) {  // 2 heads x 32 rows per block, fast fp8 widening, Q in registers
+                if (tcv == 2 || TA_SMEM > smem_limit_) {  // 2 heads x 32 rows per block, fast fp8 widening, Q in registers
                     AttnDst d{};
                     d.o[0] = attn_x_;
                     auto tf = kv4_ ? (x16 ? k_qsa_attn_tc2<2, true, true> : k_qsa_attn_tc2<2, false, true>)
@@ -4597,10 +4625,11 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // default, but no faster: CE prefill is bound by the exchanges (16K -0.6 %, 100K +0.7 %), so it stays off
                 static const bool qpf_ce_on = env_int("FLASH_QPF_CE", 0);
                 const bool ce_x = xstage_ && comm_.xfer == kXferCE;
-                if (pfsel && !pfdec_ && pf_ && sel_on_ && mr > MAXM && std::min(pfs, attn_split_) >= 1 && (!ce_x || qpf_ce_on)) {
+                const size_t pfsel_smem = qpf_smem(lbmax);
+                if (pfsel_smem <= smem_limit_ && pfsel && !pfdec_ && pf_ && sel_on_ && mr > MAXM && std::min(pfs, attn_split_) >= 1 && (!ce_x || qpf_ce_on)) {
                     const int S = std::min(pfs, attn_split_);
                     for (int z = 1; z < S; z++) d.o[z] = attn_spl_ + (size_t)(z - 1) * XROWS * NQ * (HD + 2);
-                    const size_t smem = qpf_smem(lbmax);
+                    const size_t smem = pfsel_smem;
                     static const int hv0 = env_int("FLASH_QPF_H", 3);  // bit 0: fp16 P.V, bit 1: fp16 Q.K
                     const int hv = kv4_ && !kv4_qkh_ok_ ? hv0 & 1 : hv0;  // (4-bit: fp16 Q.K only under its bound, alloc_state)
                     auto kf = kv4_ ? (hv == 3 ? k_qsa_pfsel<true, true, true> : hv == 2 ? k_qsa_pfsel<false, true, true> : hv == 1 ? k_qsa_pfsel<true, false, true> : k_qsa_pfsel<false, false, true>)
@@ -4655,15 +4684,15 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // Off when another rank of this TP group shares the card (TP4 on 3 cards): KV1 blocks spin on the peers'
                 // q flags and take every SM's registers, so the same-card peer's q producer could not run (review M1).
                 qd_kv1_decide();
-                const bool kv1 = qd_kv1_ && (mr > MAXM || kv1_dec(mr));
+                const bool kv1 = QD_SMEM > smem_limit_ || (qd_kv1_ && (mr > MAXM || kv1_dec(mr)));
                 auto qdf = kv4_ ? (kv1 ? k_qsa_dec<true, 0, true> : k_qsa_dec<false, 0, true>) : kv1 ? k_qsa_dec<true> : k_qsa_dec<false>;
                 qdf<<<dim3(NKV, mr, S), 128, kv1 ? QD_SMEM1 : QD_SMEM, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, p_, xq,
                                                                         sel_on_ ? isel_ : nullptr, insel_, lbmax, nullptr, rbcur_, q16, kvmap(L),
                                                                         kvs_ && mr <= MAXM ? psel_ : nullptr, mr <= MAXM ? qd_mint(mr, S) : 0);
                 if (S > 1) k_attn_merge<<<dim3(NQ, mr), HD, 0, st_>>>(d, S);
                 static const bool qcmp = env_int("FLASH_QPF_CMP", 0);
-                if (qcmp && !kv4_ && pf_ && sel_on_ && mr > MAXM && attnB_ && S == 1) {  // debug: k_qsa_pfsel shadow vs k_qsa_dec (eager)
-                    const size_t smem = qpf_smem(lbmax);
+                if (pfsel_smem <= smem_limit_ && qcmp && !kv4_ && pf_ && sel_on_ && mr > MAXM && attnB_ && S == 1) {  // debug: k_qsa_pfsel shadow vs k_qsa_dec (eager)
+                    const size_t smem = pfsel_smem;
                     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_pfsel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
                     AttnDst d2{};
                     d2.o[0] = attnB_;
@@ -4845,8 +4874,8 @@ void Worker::moe(Layer& L, int m) {
         int ns = 4;
         if (moe_pre_) {
         } else {
-        if (L.router8.q) { rows8(L.router8, x_, H, rlog_, 528, m, st_); ns = 1; }
-        else gemv_w16_rows(L.router, x_, H, rlog_, 528, m, st_, 4, (size_t)m * 528);
+        if (L.router8.q) { rows8(L.router8, x_, H, rlog_, ROUTER_ROWS, m, st_); ns = 1; }
+        else gemv_w16_rows(L.router, x_, H, rlog_, ROUTER_ROWS, m, st_, 4, (size_t)m * ROUTER_ROWS);
         k_topk_rows<<<m, NE, 0, st_>>>(rlog_, ns, gsel_, gw_, gsh_, L.stats, m);
         }
         // down into the slot buffer + ordered sums (not in deterministic mode: its fixed-point atomics are exact)
@@ -4889,7 +4918,7 @@ void Worker::moe(Layer& L, int m) {
         {
             int8_t* const xq = reinterpret_cast<int8_t*>(xh_);
             float2* const xqs = reinterpret_cast<float2*>(xq + H);
-            if (!moe_pre_) k_xh_to_q<64><<<m, 160, 0, st_>>>(xh_, xq, xqs);
+            if (!moe_pre_) k_xh_to_q<64><<<m, H / 16, 0, st_>>>(xh_, xq, xqs);
             // half-group blocks (WT = 1: 128 registers, 2 blocks / SM). The whole-group variant (WT = 2, 248 registers,
             // 1 block / SM; tools/mb/mb_gu_det.cu) gave different activations for a few tokens now and then next to the
             // engine's other streams in an earlier test setup, and later proved deterministic but not faster.
@@ -4917,7 +4946,7 @@ void Worker::moe(Layer& L, int m) {
         if (slot || win) {
             // W4A8 down (prefill-r3): the act rows quantized in place, then s8 MMA (user decision: kernel -15 %)
             if (win) {
-                k_slot_cuts<<<1, 512, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
+                k_slot_cuts<<<1, NE, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
                 static bool said = false;
                 if (!said && p_.rank == 0) {
                     said = true;
@@ -4947,7 +4976,7 @@ void Worker::moe(Layer& L, int m) {
             else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            k_moe_sum<<<m, 320, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
+            k_moe_sum<<<m, H / 8, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
             }
         } else {
             k_moe_dn_pf<2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
@@ -4973,15 +5002,15 @@ void Worker::moe(Layer& L, int m) {
     // grouped MoE: from FLASH_MOE_G rows (default 9; 0 off) each job computes only the rows that picked its expert
     static const int gmin = env_int("FLASH_MOE_G", 9);
     const bool grouped = gmin > 0 && m >= gmin && m > 1 && !(L.router8.q && m <= 8 && (rv == 0 || rv == 5)) && rv != 2;
-    if (L.router8.q && m <= 8 && (rv == 0 || rv == 5)) {  // router v5: GEMV + top-10 + jobs in one kernel
+    if (!flash_shape::qwen4 && L.router8.q && m <= 8 && (rv == 0 || rv == 5)) {  // Flash-Next fused router
         k_route_f<<<dim3(9, RF_SPLIT), 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
                                                      gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_,
                                                      coldcnt_);
         KCHK("k_route_f");
     } else {
     int RS = 4;  // router K split (33 row tiles alone would leave most SMs idle)
-    if (L.router8.q) { gemv_w8(L.router8, x_, H, rlog_, 528, m, st_); RS = 1; }
-    else gemv_w16(L.router, x_, H, rlog_, 528, m, st_, RS, (size_t)MAXM * 528);
+    if (L.router8.q) { gemv_w8(L.router8, x_, H, rlog_, ROUTER_ROWS, m, st_); RS = 1; }
+    else gemv_w16(L.router, x_, H, rlog_, ROUTER_ROWS, m, st_, RS, (size_t)MAXM * ROUTER_ROWS);
     if (rv == 4 || (rv != 2 && m > 1)) {  // FLASH_ROUTE=1: the previous default (v4, route2 for m = 1)  // per-row top-10 blocks + one job-building block
         k_topk_rows<<<m, NE, 0, st_>>>(rlog_, RS, gsel_, gw_, gsh_, L.stats);
         KCHK("k_topk_rows");
@@ -5253,7 +5282,7 @@ void Worker::head_sample_b(int m, int* dst, const int* rs, const int* ext) {  //
 
 bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
     CUDA_CHECK(cudaSetDevice(dev_));
-    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs the INT8 n-gram table");
+    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs a byte-encoded n-gram table");
     if (ngp_.flags) return true;  // (already staged)
     const size_t rows = (size_t)MAXM * PLE_HEADS;
     long long* req = nullptr;
@@ -6146,17 +6175,23 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 hc_rows(*next, Rb + (size_t)o0 * RW, injb + (size_t)o0 * HC, agq_x_, xho, nr, ps);
                 k_xh_to_x<<<64, 256, 0, ps>>>(xho, agq_x_, (size_t)nr * H / 2);
                 k_x_to_r8<<<nr, H / 16, 0, ps>>>(agq_x_, H, H, agq_r8_, agq_r8s_);
-                k_rows_q<<<dim3((nr + RQ_TB - 1) / RQ_TB, (ml->router8.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
-                    ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, 528, nr);
+                const int tb = (nr + RQ_TB - 1) / RQ_TB;
+                const W8& router = ml->router8;
+                if (RQ_SMEM > smem_limit_)
+                    k_rows_qt<3, 2><<<dim3(tb, (router.n + 95) / 96), 256, rq_smem<3, 2>(), ps>>>(
+                        router.q, router.s, H, router.n, agq_r8_, agq_r8s_, agq_rlog_, ROUTER_ROWS, nr);
+                else
+                    k_rows_q<<<dim3(tb, (router.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
+                        router.q, router.s, H, router.n, agq_r8_, agq_r8s_, agq_rlog_, ROUTER_ROWS, nr);
                 k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr);
                 int8_t* const xq = reinterpret_cast<int8_t*>(xho);
-                k_xh_to_q<64><<<nr, 160, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
-                k_agq_pack<<<nr, 160, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,
+                k_xh_to_q<64><<<nr, H / 16, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
+                k_agq_pack<<<nr, H / 16, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,
                                                  reinterpret_cast<char*>(xb) + (size_t)o0 * AGQ_ROWB);
                 KCHK("agq owner");
             }
             row_ag(1, o0, o1, ps, 0, rr, AGQ_ROWB);
-            k_agq_unpack<<<mc, 160, 0, ps>>>(reinterpret_cast<const char*>(xb) + (size_t)off * AGQ_ROWB, xhb + (size_t)off * H,
+            k_agq_unpack<<<mc, H / 16, 0, ps>>>(reinterpret_cast<const char*>(xb) + (size_t)off * AGQ_ROWB, xhb + (size_t)off * H,
                                                gsel_ + (size_t)off * TOPK, gw_ + (size_t)off * TOPK, gsh_ + off, o0 - off, o1 - off);
             KCHK("agq unpack");
         } else if (sp && next) {
@@ -6787,6 +6822,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         flush_y(n);
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
+        nf_layer(li, n);
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head

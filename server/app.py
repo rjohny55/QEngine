@@ -33,6 +33,7 @@ import time
 import traceback
 import uuid
 from datetime import datetime
+from typing import NamedTuple
 
 import jinja2
 import jinja2.ext
@@ -343,6 +344,12 @@ class Template:
 _BYTES = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
 _BYTE_OF = {chr(b): b for b in _BYTES}
 _BYTE_OF.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in _BYTES)})
+
+
+class TokenUsageProgress(NamedTuple):
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
 
 
 class LpText(str):
@@ -1277,6 +1284,9 @@ class Generator:
         if prof.defaults.get("renderer") == "dsv4":
             from dsv4_engine import Dsv4Template
             self.tmpl = Dsv4Template(prof)
+        elif prof.defaults.get("renderer") == "qwen4":
+            from qwen4_chat import Qwen4Template
+            self.tmpl = Qwen4Template(args.model, self.tok, tok_json)
         else:
             self.tmpl = Template(args.template)
         # encode(): the prompt is tokenized segment by segment at this atomic special token
@@ -1637,7 +1647,11 @@ class Generator:
                 tools = canonical_tools(tools)
             mk = getattr(self, "marks", None)
             r_msgs, r_tools = (mk.protect_messages(messages), mk.protect(tools)) if mk is not None else (messages, tools)
-            if self.profile.is_glm:
+            qwen4_segments = None
+            if self.profile.family == "qwen4-35b":
+                qwen4_segments = self.tmpl.segments(messages, tools, **kw)
+                text = "".join(segment.text for segment in qwen4_segments)
+            elif self.profile.is_glm:
                 # GLM template: reasoning_effort in (low, high), anything else -> max; no enable_thinking variable: the
                 # generation prompt ends with <think>, so thinking off closes it right away
                 kw_in, kw = kw, dict(kw)
@@ -1695,7 +1709,14 @@ class Generator:
                 os.makedirs(d, exist_ok=True)
                 with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                     f.write(mk.restore(text) if mk is not None else text)
-            ids = self.encode(text)
+            if qwen4_segments is None:
+                ids = self.encode(text)
+            else:
+                ids = Ids()
+                for segment in qwen4_segments:
+                    if not ids.hint and segment.tag == "user/role" and segment.text.startswith("<|im_start|>"):
+                        ids.hint = len(ids)
+                    ids.extend(self.tmpl.tokenize_segment(segment.text, allow_special=segment.allow_special))
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
                 ids.hint = 0 if (self.args.tier_reset or self.args.no_prefix_share) else \
                     self.tmpl.system_hint(r_msgs, r_tools, kw, ids, self.encode)
@@ -2813,6 +2834,8 @@ class Job:
     def __init__(self, gen, ids, p, on_text, cancelled, affinity):
         self.gen, self.ids, self.p, self.on_text, self.cancelled = gen, ids, p, on_text, cancelled
         self.affinity = affinity
+        self.continuous_usage = p.get("continuous_usage", False)
+        self.last_usage_at = 0.0
         self.lp = p.get("logprobs")
         self.grammar, self.grammar_s, self.gsteps = None, 0.0, 0  # structured output (begin_start)
         self.glk = None  # TokenLookup of a constrained reply (grammar.py)
@@ -3132,6 +3155,11 @@ class Job:
                 pending = pending[:i]
                 break
         self.n += len(pending)
+        if self.continuous_usage and pending:
+            now = time.monotonic()
+            if not self.last_usage_at or now - self.last_usage_at >= 0.15:
+                self.last_usage_at = now
+                self.on_text(TokenUsageProgress(len(self.ids), self.n, self.reused))
         entry = self.lp_token(pending[0]) if self.lp is not None and pending else None
         if self.lp is not None and len(pending) > 1 and getattr(self, "lp_hs", None) is not None:
             self.lp_hs.feed(pending[1:])  # (harmony: the channel tracker sees every token of the step, review srv L10)
@@ -4298,7 +4326,20 @@ def build_app(gen: Generator, args):
             return u
 
         if body.get("stream"):
+            options = body.get("stream_options")
+            params["continuous_usage"] = (isinstance(options, dict) and options.get("include_usage") is True
+                                          and options.get("continuous_usage_stats") is True)
+
             async def sse():
+                def usage_chunk(stats, *, final=False):
+                    event = {
+                        "id": rid, "object": "chat.completion.chunk", "created": created,
+                        "model": model_name, "choices": [], "usage": usage(stats),
+                    }
+                    if final and dsv4:
+                        event["timings"] = timings(stats)
+                    return "data: " + json.dumps(event) + "\n\n"
+
                 lp_buf = []  # logprobs entries that wait for a content chunk (the parser may hold text back)
 
                 def chunk(delta, finish=None, extra=None):
@@ -4336,6 +4377,9 @@ def build_app(gen: Generator, args):
                         started = True
                         t_role = time.time()
                         yield chunk({"role": "assistant", "content": ""})
+                    if isinstance(item, TokenUsageProgress):
+                        yield usage_chunk(item._asdict())
+                        continue
                     if isinstance(item, dict):
                         st = item
                         for kind, t in parser.feed("", final=True, promote=st.get("promote_call", False)):
@@ -4351,11 +4395,7 @@ def build_app(gen: Generator, args):
                         lp_buf.extend(st.get("logprobs", ()))
                         yield chunk({}, finish)
                         # usage in its own chunk with empty choices (OpenAI stream_options.include_usage)
-                        last = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                                "model": model_name, "choices": [], "usage": usage(st)}
-                        if dsv4:
-                            last["timings"] = timings(st)
-                        yield "data: " + json.dumps(last) + "\n\n"
+                        yield usage_chunk(st, final=True)
                         yield "data: [DONE]\n\n"
                         log_stats("chat", st)
                         if STEP_PROF and sse_s[1]:
@@ -4759,7 +4799,9 @@ def resolve_model_args(args):
             args.ink_lines.append(ln)
     if args.devices is None:
         vis = [x for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
-        args.devices = ",".join(str(i) for i in range(len(vis))) if vis else "0,1,2"
+        args.devices = ",".join(str(i) for i in range(len(vis))) if vis else (
+            "0,1" if prof.family == "qwen4-35b" else "0,1,2"
+        )
     if args.split is None:
         # the profile's split is per GPU (Flash-Next: 3 values); another GPU count uses the engine's default
         sp = d["split"] or ""
@@ -4780,6 +4822,8 @@ def resolve_model_args(args):
         if not os.path.exists(lib) and prof.family == "gptoss":
             # [gptoss-rel1-lib] the 27B library cannot run this model: stop with the reason instead of a later failure
             sys.exit(f"gpt-oss engine library not built: {lib} is missing (run src/gptoss/build.sh)")
+        if not os.path.exists(lib) and prof.family == "qwen4-35b":
+            sys.exit(f"Qwen4 engine library not built: {lib} is missing (build qflash_qwen4)")
         args.engine_lib = lib if os.path.exists(lib) else os.path.join(ROOT, "build", "libqengine.so")
     if d.get("own_template"):  # GLM: the model's own template unless one was given explicitly
         own = os.path.join(args.model, "chat_template.jinja")

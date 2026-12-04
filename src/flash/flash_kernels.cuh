@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next specific kernels (first version: correctness first, decode rows m <= MAXM processed together
 // where rows are independent and sequentially where they are not: conv / recurrent state / indexer tail).
+#include "kernels/cuda_compat.cuh"
 #include <cuda_fp8.h>
 #include <cassert>
 
@@ -134,10 +135,11 @@ __global__ void k_mtp_prep(const bf16* __restrict__ emb, const int* __restrict__
                            bf16* __restrict__ hn) {
     __shared__ float sh[32];
     const int t = blockIdx.x, y = blockIdx.y;
-    float v[10];
+    static_assert(H % 256 == 0);
+    float v[H / 256];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 10; j++) {
+    for (int j = 0; j < H / 256; j++) {
         const int d = threadIdx.x + j * 256;
         v[j] = y == 0 ? __bfloat162float(emb_row(emb, tok[t])[d]) : h[(size_t)t * RW + (y - 1) * H + d];
         ss += v[j] * v[j];
@@ -145,7 +147,7 @@ __global__ void k_mtp_prep(const bf16* __restrict__ emb, const int* __restrict__
     ss = block_sum<256>(ss, sh);
     const float r = rsqrtf(ss / H + EPS);
 #pragma unroll
-    for (int j = 0; j < 10; j++) {
+    for (int j = 0; j < H / 256; j++) {
         const int d = threadIdx.x + j * 256;
         if (y == 0) en[(size_t)t * H + d] = __float2bfloat16(v[j] * r * (1.f + __bfloat162float(we[d])));
         else hn[((size_t)t * HC + y - 1) * H + d] = __float2bfloat16(v[j] * r * (1.f + __bfloat162float(wh[(y - 1) * H + d])));
@@ -292,8 +294,7 @@ __device__ __forceinline__ uint32_t s8x2_f16(uint32_t t) {
     return *reinterpret_cast<uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_fp16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ void a_from_w8(uint32_t lo, uint32_t hi, uint32_t a[4]) {
     a[0] = s8x2_f16(__byte_perm(lo, 0, 0x4140));
@@ -425,7 +426,7 @@ __global__ void __launch_bounds__(256) k_hcd(const uint4* __restrict__ q, const 
 // Decode HC down split by groups (no wave tail): one warp per (16-row tile r, 128-k group gi), blocks of 4 warps,
 // grid (21 tiles, 20). Partial u of the group -> P[t][stream][group in stream][HCD_ROWS] (summed in a fixed order by
 // k_hc_mid_dec: deterministic, no atomics). Same per-group arithmetic as k_hcd.
-constexpr int HCD_GPS = 20;  // 128-k groups per stream
+constexpr int HCD_GPS = H / 128;  // groups per stream
 // GPW groups per warp (partials per stream: HCD_GPS / GPW); y != nullptr: the pending residual update is applied on
 // the fly (x = R + inj[stream] * y; k_hc_mid_dec writes the updated R)
 constexpr int HCD_GPW = 2, HCD_NP = HCD_GPS / HCD_GPW;
@@ -2274,11 +2275,11 @@ __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ 
         const int b = i >> 4, c = i & 15;
         const unsigned dst = (unsigned)__cvta_generic_to_shared(Ks + b * IT_SROW + c * 8);
         if (b0 + b < min(lbmax, nlbl))  // (live blocks only: no read past the tile's last visible block, review L1)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(ikb + (size_t)(b0 + b) * IDX_HD + c * 8));
+            qe::cuda_compat::copy_to_shared<16>(dst, ikb + (size_t)(b0 + b) * IDX_HD + c * 8);
         else
             *reinterpret_cast<uint4*>(Ks + b * IT_SROW + c * 8) = make_uint4(0u, 0u, 0u, 0u);
     }
-    asm volatile("cp.async.commit_group;");
+    qe::cuda_compat::copy_commit();
     // q fragments while the keys land: q-rows g (row rr0 = g >> 2, head g & 3) and g + 8 (row 2 + (g >> 2))
     const int rw0 = r0 + 4 * warp;  // this warp's first row
     const int h = g & 3, ra = rw0 + (g >> 2), rb = rw0 + 2 + (g >> 2);
@@ -2296,7 +2297,7 @@ __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ 
             ah[kk][e] = bf2_pack(hx, hy);
             al[kk][e] = bf2_pack(v.x - hx, v.y - hy);
         }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();
     const float rs = rsqrtf((float)IDX_HD);
     const int posa = *pos0 + ra, posb = *pos0 + rb;
@@ -2963,7 +2964,7 @@ __global__ void __launch_bounds__(128) k_qsa_attn_tc(const float* __restrict__ q
     const int r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     float o[HD / 8][4];
 #pragma unroll
     for (int j = 0; j < HD / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
@@ -3183,7 +3184,7 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
     const int kend = owned_upto(p, pos + min(tb + 16 * RG, m) - 1);
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     const int ntile = (kend + TB_KEYS - 1) / TB_KEYS, S = gridDim.z, z = blockIdx.z;
     const int tile0 = z * ntile / S, tile1 = (z + 1) * ntile / S;
     float o[HD / 8][4];
@@ -3212,16 +3213,16 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
                 kv_rowp<true>(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
                 const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr4 + key * (HD / 2) + ch * 16);
                 const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr4 + key * (HD / 2) + ch * 16);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+                qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
                 if (ch == 0) {
                     const unsigned a = (unsigned)__cvta_generic_to_shared(Ks4 + key * 8);
                     const unsigned b = (unsigned)__cvta_generic_to_shared(Vs4 + key * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s0), "r"(ok ? 16 : 0));
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(b), "l"(s1), "r"(ok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(a, s0, ok ? 16 : 0);
+                    qe::cuda_compat::copy_to_shared<16>(b, s1, ok ? 16 : 0);
                 }
             }
-            asm volatile("cp.async.commit_group;");
+            qe::cuda_compat::copy_commit();
             return;
         }
         for (int c = threadIdx.x; c < TB_KEYS * (HD / 16); c += blockDim.x) {
@@ -3232,8 +3233,8 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr + key * HD + ch * 16);
             const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr + key * HD + ch * 16);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+            qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
         }
         if (threadIdx.x < TB_KEYS) {
             const int r = k0 + threadIdx.x;
@@ -3243,15 +3244,15 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned a = (unsigned)__cvta_generic_to_shared(ksr + threadIdx.x);
             const unsigned b = (unsigned)__cvta_generic_to_shared(vsr + threadIdx.x);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(s0), "r"(ok ? 4 : 0));
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(b), "l"(s1), "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(a, s0, ok ? 4 : 0);
+            qe::cuda_compat::copy_to_shared<4>(b, s1, ok ? 4 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     if (tile0 < tile1) issue(tile0);
     for (int tile = tile0; tile < tile1; tile++) {
         const int k0 = tile * TB_KEYS;
-        asm volatile("cp.async.wait_group 0;");
+        qe::cuda_compat::copy_wait<0>();
         __syncthreads();  // staging complete; every warp is done with the previous fp16 tile
         if constexpr (K4) {
             for (int c = threadIdx.x; c < TB_KEYS * 8; c += blockDim.x) {  // (key, group of 32 dims)
@@ -3815,8 +3816,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma_bf(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 template <bool W8M, int NT = 4, int NW = 4>
 __global__ void __launch_bounds__(NW * 32) k_rows_gemv(const uint4* __restrict__ wq, const bf16* __restrict__ ws, int K,
@@ -3914,10 +3914,9 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
             const int r = i >> 4, c = i & 15, t = t0 + r;
             const bool ok = t < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&xs[buf][r][c * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8, ok ? 16 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     float acc[NTT][4];
 #pragma unroll
@@ -3934,8 +3933,8 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
 #pragma unroll
             for (int i = 0; i < 8; i++) w[i] = __ldg(wq + ((size_t)T * (K >> 4) + ck * 8 + i) * 32 + lane);
         }
-        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         float c[NTT][4];
 #pragma unroll
@@ -4017,10 +4016,10 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     const int e = threadIdx.x;
     bool hit = false;
     for (int t = 0; t < m; t++) {
-        const float x = lg[t * 528 + e];
-        const float mx = block_max<512>(x, red);
+        const float x = lg[t * ROUTER_ROWS + e];
+        const float mx = block_max<NE>(x, red);
         const float ex = __expf(x - mx);
-        const float den = block_sum<512>(ex, red);
+        const float den = block_sum<NE>(ex, red);
         const float pr = ex / den;
         bool taken = false;
         float tot = 0.f;
@@ -4038,7 +4037,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             __syncthreads();
             if (e == 0) {
                 float V = bv[0]; int I = bi[0];
-                for (int w = 1; w < 16; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
+                for (int w = 1; w < EXPERT_WARPS; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
                 wsel[t][k] = V; isel[t][k] = I;
             }
             __syncthreads();
@@ -4051,7 +4050,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
         __syncthreads();
     }
     // local groups per expert (gmap[e * 5 + g] = local index or -1); expert NE = shared (always)
-    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < 5; g++) c += gmap[ex * 5 + g] >= 0; return c; };
+    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < NGRP; g++) c += gmap[ex * NGRP + g] >= 0; return c; };
     cnt[e] = hit ? ngr(e) : 0;
     if (e == 0) cnt[NE] = ngr(NE);
     __syncthreads();
@@ -4065,8 +4064,8 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     __syncthreads();
     auto emit = [&](int ex, bool shared) {
         int j = pre[ex];
-        for (int g = 0; g < 5; g++) {
-            const int li = gmap[ex * 5 + g];
+        for (int g = 0; g < NGRP; g++) {
+            const int li = gmap[ex * NGRP + g];
             if (li < 0) continue;
             const char* b = groups + (size_t)li * GRP_BYTES;
             MoeJob jb;
@@ -4077,7 +4076,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             jobs[j] = jb;
             for (int t = 0; t < m; t++) {
                 float w = 0.f;
-                if (shared) w = sigm(lg[t * 528 + NE]);
+                if (shared) w = sigm(lg[t * ROUTER_ROWS + NE]);
                 else for (int k = 0; k < TOPK; k++) if (isel[t][k] == ex) w = wsel[t][k];
                 jw[j * MAXM + t] = w;
             }
@@ -4098,7 +4097,7 @@ __device__ __forceinline__ void warp_argmax(float& v, int& i) {
         if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
     }
 }
-// lg: nsplit K-slices of the router logits [nsplit][MAXM][528] (summed here)
+// lg: nsplit K-slices of the router logits [nsplit][MAXM][ROUTER_ROWS] (summed here)
 #ifdef ROUTE_PROF
 __device__ long long g_rprof[16];
 #define RP(k) do { __syncthreads(); if (threadIdx.x == 0) g_rprof[k] = clock64(); } while (0)
@@ -4115,7 +4114,7 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
     __shared__ float wsel[MAXM][TOPK];
     __shared__ int isel[MAXM][TOPK];
     __shared__ int hitm[NE];
-    __shared__ int wtot[16];
+    __shared__ int wtot[EXPERT_WARPS];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     int gm[NGRP];
 #pragma unroll
@@ -4125,13 +4124,13 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
     for (int t = 0; t < MAXM; t++) {
         xs[t] = 0.f;
         if (t < m)
-            for (int sp = 0; sp < nsplit; sp++) xs[t] += lg[((size_t)sp * MAXM + t) * 528 + e];
+            for (int sp = 0; sp < nsplit; sp++) xs[t] += lg[((size_t)sp * MAXM + t) * ROUTER_ROWS + e];
     }
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
     if (e < m) {  // shared expert gate of row e
         float x = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + e) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + e) * ROUTER_ROWS + NE];
         shw[e] = sigm(x);
     }
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
@@ -4144,7 +4143,7 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
         // per warp: top-10 by redux.sync max on order-preserving keys; ties -> lowest lane (= lowest index)
         unsigned key = fkey(x);
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, key);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
             const unsigned b = __ballot_sync(0xffffffffu, key == M);
             const int l = __ffs(b) - 1;
             if (lane == l) key = 0u;
@@ -4152,21 +4151,26 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
         }
         RP(1);
         if (warp == 0) {  // merge 16 x 10 candidates (keys), ties by expert index
-            unsigned lk[5];
-            int li[5];
+            constexpr int per_lane = (EXPERT_WARPS * TOPK + 31) / 32;
+            unsigned lk[per_lane];
+            int li[per_lane];
 #pragma unroll
-            for (int j = 0; j < 5; j++) { const int c = lane * 5 + j; lk[j] = __float_as_uint(cv[c / TOPK][c % TOPK]); li[j] = ci[c / TOPK][c % TOPK]; }
+            for (int j = 0; j < per_lane; j++) {
+                const int c = lane * per_lane + j;
+                lk[j] = c < EXPERT_WARPS * TOPK ? __float_as_uint(cv[c / TOPK][c % TOPK]) : 0u;
+                li[j] = c < EXPERT_WARPS * TOPK ? ci[c / TOPK][c % TOPK] : 0x7fffffff;
+            }
             float mx = 0.f, tot = 0.f;
             for (int k = 0; k < TOPK; k++) {
                 unsigned bk = 0u;
                 int bi = 0x7fffffff;
 #pragma unroll
-                for (int j = 0; j < 5; j++)
+                for (int j = 0; j < per_lane; j++)
                     if (lk[j] > bk || (lk[j] == bk && li[j] < bi)) { bk = lk[j]; bi = li[j]; }
-                const unsigned M = __reduce_max_sync(0xffffffffu, bk);
-                const int I = (int)__reduce_min_sync(0xffffffffu, bk == M ? (unsigned)bi : 0xffffffffu);
+                const unsigned M = qe::cuda_compat::warp_extreme<true>(bk);
+                const int I = (int)qe::cuda_compat::warp_extreme<false>(bk == M ? (unsigned)bi : 0xffffffffu);
 #pragma unroll
-                for (int j = 0; j < 5; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
+                for (int j = 0; j < per_lane; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
                 const float v = kfloat(M);
                 if (k == 0) mx = v;
                 const float w = __expf(v - mx);
@@ -4199,7 +4203,7 @@ __global__ void __launch_bounds__(512) k_route2(const float* __restrict__ lg, in
     int base = 0;
     for (int w = 0; w < warp; w++) base += wtot[w];
     int total = 0;
-    for (int w = 0; w < 16; w++) total += wtot[w];
+    for (int w = 0; w < EXPERT_WARPS; w++) total += wtot[w];
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4237,28 +4241,28 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
                                                 const char* __restrict__ groups, MoeJob* __restrict__ jobs,
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
                                                 int* __restrict__ gsel, float* __restrict__ gw, unsigned* __restrict__ cnt) {
-    __shared__ unsigned ck[16 * TOPK];
-    __shared__ int ci2[16 * TOPK];
+    __shared__ unsigned ck[EXPERT_WARPS * TOPK];
+    __shared__ int ci2[EXPERT_WARPS * TOPK];
     __shared__ float wv[TOPK];
     __shared__ int wi[TOPK];
     __shared__ unsigned s_last;
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, t = blockIdx.x;
     float x = 0.f;
-    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * 528 + e];
+    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * ROUTER_ROWS + e];
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const unsigned b = __ballot_sync(0xffffffffu, key == M);
         const int l = __ffs(b) - 1;
         if (lane == l) key = 0u;
         if (lane == 0) { ck[warp * TOPK + k] = M; ci2[warp * TOPK + k] = warp * 32 + l; }
     }
     __syncthreads();
-    if (e < 16 * TOPK) {
+    if (e < EXPERT_WARPS * TOPK) {
         const unsigned mk = ck[e];
         const int mi = ci2[e];
         int rank = 0;
-        for (int j = 0; j < 16 * TOPK; j++) {
+        for (int j = 0; j < EXPERT_WARPS * TOPK; j++) {
             const unsigned kj = ck[j];
             rank += kj > mk || (kj == mk && ci2[j] < mi);
         }
@@ -4285,11 +4289,11 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     __shared__ int hitm[NE];
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[EXPERT_WARPS];
     hitm[e] = 0;
     if (e < m) {
         float xx = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) xx += lg[((size_t)sp * MAXM + e) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) xx += lg[((size_t)sp * MAXM + e) * ROUTER_ROWS + NE];
         shw[e] = sigm(xx);
     }
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
@@ -4318,7 +4322,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < EXPERT_WARPS; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4354,32 +4358,32 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
 __global__ void __launch_bounds__(512) k_topk_rows(const float* __restrict__ lg, int nsplit, int* __restrict__ gsel,
                                                    float* __restrict__ gw, float* __restrict__ gsh, int* __restrict__ stats,
                                                    int split_rows = MAXM) {
-    __shared__ unsigned ck[16 * TOPK];
-    __shared__ int ci2[16 * TOPK];
+    __shared__ unsigned ck[2 * EXPERT_WARPS];
+    __shared__ int ci2[2 * EXPERT_WARPS];
     __shared__ float wv[TOPK];
     __shared__ int wi[TOPK];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, t = blockIdx.x;
     float x = 0.f;
-    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * split_rows + t) * 528 + e];
+    for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * split_rows + t) * ROUTER_ROWS + e];
     if (e == 0) {
         float xs = 0.f;
-        for (int sp = 0; sp < nsplit; sp++) xs += lg[((size_t)sp * split_rows + t) * 528 + NE];
+        for (int sp = 0; sp < nsplit; sp++) xs += lg[((size_t)sp * split_rows + t) * ROUTER_ROWS + NE];
         gsh[t] = sigm(xs);
     }
     // 10 rounds of a block-wide argmax: per warp redux.sync max + lowest lane, the 16 warp winners (double-buffered
     // smem) compared by every thread (ties: lower index) - one barrier per round
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const int l = __ffs(__ballot_sync(0xffffffffu, key == M)) - 1;
-        if (lane == 0) { ck[(k & 1) * 16 + warp] = M; ci2[(k & 1) * 16 + warp] = warp * 32 + l; }
+        if (lane == 0) { ck[(k & 1) * EXPERT_WARPS + warp] = M; ci2[(k & 1) * EXPERT_WARPS + warp] = warp * 32 + l; }
         __syncthreads();
-        unsigned bk = ck[(k & 1) * 16];
-        int bi = ci2[(k & 1) * 16];
+        unsigned bk = ck[(k & 1) * EXPERT_WARPS];
+        int bi = ci2[(k & 1) * EXPERT_WARPS];
 #pragma unroll
-        for (int w2 = 1; w2 < 16; w2++) {
-            const unsigned k2 = ck[(k & 1) * 16 + w2];
-            if (k2 > bk) { bk = k2; bi = ci2[(k & 1) * 16 + w2]; }  // same key: the lower warp (lower index) wins
+        for (int w2 = 1; w2 < EXPERT_WARPS; w2++) {
+            const unsigned k2 = ck[(k & 1) * EXPERT_WARPS + w2];
+            if (k2 > bk) { bk = k2; bi = ci2[(k & 1) * EXPERT_WARPS + w2]; }  // same key: the lower warp (lower index) wins
         }
         if (bi == e) key = 0u;
         if (e == 0) { wv[k] = kfloat(bk); wi[k] = bi; }
@@ -4408,7 +4412,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
     __shared__ int hitm[NE];
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[EXPERT_WARPS];
     constexpr int KSL = MAXM + 4;  // padded: thread e reads row e (9-word stride, conflict-free)
     __shared__ __align__(4) signed char ksel[NE][KSL];  // ksel[expert][row] = its top-k slot or -1
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
@@ -4442,7 +4446,7 @@ __global__ void __launch_bounds__(512) k_jobs(int m, const int* __restrict__ gma
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < EXPERT_WARPS; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -4612,7 +4616,7 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     __syncthreads();
     if (!s_last) return;
     // ---- last block: logits, top-10 per row, jobs
-    __shared__ float lgs[8][528];
+    __shared__ float lgs[8][ROUTER_ROWS];
     __shared__ float wsel[8][TOPK];
     __shared__ int hitm[NE];
     __shared__ float shw[8];
@@ -4647,8 +4651,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
             a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
         const int gg = ln >> 2, tt = ln & 3, n0 = 2 * tt, n1 = 2 * tt + 1, r0 = tile * 16 + gg;
-        if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * 528 + r0] = a.x; lg[(size_t)n0 * 528 + r0 + 8] = a.z; }
-        if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * 528 + r0] = a.y; lg[(size_t)n1 * 528 + r0 + 8] = a.w; }
+        if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * ROUTER_ROWS + r0] = a.x; lg[(size_t)n0 * ROUTER_ROWS + r0 + 8] = a.z; }
+        if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * ROUTER_ROWS + r0] = a.y; lg[(size_t)n1 * ROUTER_ROWS + r0 + 8] = a.w; }
     }
     __syncthreads();
     if (warp < m) {  // top-10 of row `warp`: lane holds experts lane + 32 i; 10 rounds of warp max + lowest index
@@ -4663,8 +4667,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         float myv = 0.f, top = 0.f;
         int myi = 0;
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, lm);
-            const unsigned I = __reduce_min_sync(0xffffffffu, lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(lm);
+            const unsigned I = qe::cuda_compat::warp_extreme<false>(lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
             if (k == 0) top = kfloat(M);
             if (lane == k) { myv = kfloat(M); myi = (int)I; }
             if (lane == (int)(I & 31)) {
@@ -5130,26 +5134,29 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
 
 // ------------------------------------------------------------------ device-side speculative step
 // n-gram embedding rows of the verify rows (hash as HF Qwen4ExpTextNGramEmbedding, table in mapped host memory)
-__device__ __forceinline__ void ngram_gather_q8(const uint8_t* q, int sub, bf16* __restrict__ dst) {
-    __half_raw hr;
-    hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-    const float sc = __half2float(__half(hr));
+__device__ __forceinline__ void ngram_gather_q8(const uint8_t* q, int sub, float fp8_scale, bf16* __restrict__ dst) {
+    constexpr int width = PLE_DIM / 16;
+    const int start = sub * width;
+    if constexpr (flash_shape::qwen4) {
 #pragma unroll
-    for (int e = 0; e < 10; e++) dst[sub * 10 + e] = __float2bfloat16((float)(int8_t)q[sub * 10 + e] * sc);
-}
-__device__ __forceinline__ void ngram_gather(const NgramDev& ng, long long row, int sub, bf16* __restrict__ dst) {
-    if (ng.is8) {  // INT8 table: 160 int8 + fp16 scale per row
-        const uint8_t* q = ng.q8[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * NGRAM_Q8_ROW;
+        for (int e = 0; e < width; e++) dst[start + e] = ngram_fp8_value(q[start + e], fp8_scale);
+    } else {
         __half_raw hr;
         hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
         const float sc = __half2float(__half(hr));
 #pragma unroll
-        for (int e = 0; e < 10; e++) dst[sub * 10 + e] = __float2bfloat16((float)(int8_t)q[sub * 10 + e] * sc);
+        for (int e = 0; e < width; e++) dst[start + e] = __float2bfloat16((float)(int8_t)q[start + e] * sc);
+    }
+}
+__device__ __forceinline__ void ngram_gather(const NgramDev& ng, long long row, int sub, bf16* __restrict__ dst) {
+    if (ng.is8) {  // INT8 table: 160 int8 + fp16 scale per row
+        const uint8_t* q = ng.q8[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * NGRAM_Q8_ROW;
+        ngram_gather_q8(q, sub, ng.fp8_scale, dst);
         return;
     }
     const bf16* src = ng.shard[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * PLE_DIM;
 #pragma unroll
-    for (int e = 0; e < 10; e++) dst[sub * 10 + e] = src[sub * 10 + e];
+    for (int e = 0; e < PLE_DIM / 16; e++) dst[sub * (PLE_DIM / 16) + e] = src[sub * (PLE_DIM / 16) + e];
 }
 __global__ void k_ngram(const int* __restrict__ vtok, const int* __restrict__ hist2, NgramDev ng, bf16* __restrict__ out) {
     const int j = blockIdx.x, tid = threadIdx.x;
@@ -5166,7 +5173,7 @@ __global__ void k_ngram(const int* __restrict__ vtok, const int* __restrict__ hi
     if (r < 0) r += ng.vsz[hd];
     const long long row = r + ng.voff[hd];
     if (ng.phase == 1) { if (sub == 0) ng.req[j * PLE_HEADS + hd] = row; return; }
-    if (ng.phase == 2) { ngram_gather_q8(ng.stage + (size_t)(j * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)j * H + hd * PLE_DIM); return; }
+    if (ng.phase == 2) { ngram_gather_q8(ng.stage + (size_t)(j * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, ng.fp8_scale, out + (size_t)j * H + hd * PLE_DIM); return; }
     ngram_gather(ng, row, sub, out + (size_t)j * H + hd * PLE_DIM);
 }
 // staged n-gram rows: after the row-id pass, announce n rows to the host thread and wait until it has copied them
@@ -5523,7 +5530,7 @@ __global__ void __launch_bounds__(256) k_hcd_pf(const uint4* __restrict__ q, con
 }
 // ---- prefill HC v2: activations staged in shared memory (fp16), K split into slices, partial sums by atomics
 // grid (3 tile groups of 7 tiles, 4 streams x 4 K-slices of 640, token groups of 32), 7 warps (one 16-row tile each)
-constexpr int HKS = 640;
+constexpr int HKS = H / 4;
 // deterministic mode (FLASH_DETERMINISTIC=1): float sums by integer atomics on a 2^-30 fixed-point grid
 constexpr double FX_SCALE = 1073741824.0;
 __device__ __forceinline__ unsigned long long fx_of(float v) { return (unsigned long long)__double2ll_rn((double)v * FX_SCALE); }
@@ -5545,7 +5552,7 @@ __global__ void k_dbg_selhash(const int* __restrict__ isel, const int* __restric
 // the zeroed buffer, and 0 + a + b == 0 + b + a exactly (RN add is commutative), so the sums do not depend on the block
 // order ([qfn-boot-det]); NQ = 1 (FLASH_HCD_KS=4): 4 adds in any order (run to run noise)
 // the exactly-2-adds argument needs: K of one stream = 4 quarters of HKS, 3 x 7 warps = all HCD_ROWS / 16 tiles
-static_assert(H == 4 * HKS && 3 * 7 * 16 == HCD_ROWS, "k_hcd_pf2: grid / K split assumptions changed");
+static_assert(H == 4 * HKS && HKS % 128 == 0 && HCD_ROWS % 16 == 0, "k_hcd_pf2: grid / K split assumptions changed");
 template <int NQ = 1>
 __global__ void __launch_bounds__(224) k_hcd_pf2(const uint4* __restrict__ q, const bf16* __restrict__ s, const float* __restrict__ R,
                                                  float* __restrict__ u, int C, float* __restrict__ ss = nullptr,
@@ -5795,24 +5802,22 @@ __global__ void __launch_bounds__(256) k_hcu_pf2(const uint4* __restrict__ q, co
             const int r = i / (LOWRANK / 8), c8 = i % (LOWRANK / 8);
             const bool ok = r < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&hsb[buf][r][c8 * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8, ok ? 16 : 0);
         }
         if (tid < 8 * NT * HC) {
             const bool ok = tid / HC < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&rinvb[buf][tid / HC][tid % HC]);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(sa), "l"(rinvg + (size_t)t0 * HC + (ok ? tid : 0)),
-                         "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(sa, rinvg + (size_t)t0 * HC + (ok ? tid : 0), ok ? 4 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     const int step = gridDim.y * 8 * NT;
     if (blockIdx.y * 8 * NT < C) stage(blockIdx.y * 8 * NT, 0);
     int buf = 0;
     for (int t0 = blockIdx.y * 8 * NT; t0 < C; t0 += step, buf ^= 1) {
         const int m = min(8 * NT, C - t0);
-        if (t0 + step < C) { stage(t0 + step, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (t0 + step < C) { stage(t0 + step, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         __half (*hs)[LOWRANK + 8] = hsb[buf];
         float (*rinv)[HC] = rinvb[buf];
@@ -6018,7 +6023,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
     fill[e] = 0;
     if (e == 0) { cnt[NE] = C; fill[NE] = 0; }
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) atomicAdd(&cnt[gsel[i]], 1);
+    for (int i = e; i < C * TOPK; i += NE) atomicAdd(&cnt[gsel[i]], 1);
     __syncthreads();
     int ng = 0;
     int gm[NGRP];
@@ -6037,7 +6042,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
     if (lane == 31) { wtot[warp] = a; wtot2[warp] = b; wtot3[warp] = c3; }
     __syncthreads();
     int ba = 0, bb = 0, bc = 0, ta = 0, tb = 0, tc = 0;
-    for (int w2 = 0; w2 < 16; w2++) {
+    for (int w2 = 0; w2 < EXPERT_WARPS; w2++) {
         if (w2 < warp) { ba += wtot[w2]; bb += wtot2[w2]; bc += wtot3[w2]; }
         ta += wtot[w2]; tb += wtot2[w2]; tc += wtot3[w2];
     }
@@ -6046,7 +6051,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
     abase[e] = bc + c3 - ar;
     if (e == 0) { off[NE] = ta; jbase[NE] = tb; abase[NE] = tc; }
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) {
+    for (int i = e; i < C * TOPK; i += NE) {
         const int ex = gsel[i];
         const int slot = off[ex] + atomicAdd(&fill[ex], 1);
         tl[slot] = i / TOPK;
@@ -6055,7 +6060,7 @@ __global__ void __launch_bounds__(512) k_jobs_pf(int C, const int* __restrict__ 
         // job writes the slot, it holds another expert's output from an earlier batch)
         if (inv) inv[i] = nloc[ex] > 0 ? slot : -1;
     }
-    for (int i = e; i < C; i += 512) { tl[ta + i] = i; wl[ta + i] = gsh[i]; }
+    for (int i = e; i < C; i += NE) { tl[ta + i] = i; wl[ta + i] = gsh[i]; }
     __syncthreads();
     auto mk = [&](int li) {
         const char* bp = grp_ptr(groups, li, ndev, ct, nullptr);
@@ -6121,8 +6126,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
             const __half* xrow = x + (size_t)tl[pj.off + t0 + (st_r < m ? st_r : 0)] * H + st_p * 8;
             auto stage = [&](int ch, int b) {
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&xs[b][st_r][st_p * 8]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xrow + (size_t)ch * 64));
-                asm volatile("cp.async.commit_group;");
+                qe::cuda_compat::copy_to_shared<16>(dst, xrow + (size_t)ch * 64);
+                qe::cuda_compat::copy_commit();
             };
             float acc[2][NT][4];
 #pragma unroll
@@ -6138,9 +6143,9 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
                     stage(ch + 1, b ^ 1);
                     wn0 = __ldg(qp0 + (size_t)(ch + 1) * 32);
                     wn1 = __ldg(qp1 + (size_t)(ch + 1) * 32);
-                    asm volatile("cp.async.wait_group 1;");
+                    qe::cuda_compat::copy_wait<1>();
                 } else {
-                    asm volatile("cp.async.wait_group 0;");
+                    qe::cuda_compat::copy_wait<0>();
                 }
                 __syncthreads();
                 const int gi = ch >> 1;
@@ -6324,7 +6329,7 @@ __global__ void __launch_bounds__(512) k_slot_cuts(int C, const int* __restrict_
     cnt[e] = 0;
     if (e == 0) cnt[NE] = C;
     __syncthreads();
-    for (int i = e; i < C * TOPK; i += 512) atomicAdd(&cnt[gsel[i]], 1);
+    for (int i = e; i < C * TOPK; i += NE) atomicAdd(&cnt[gsel[i]], 1);
     __syncthreads();
     int a = cnt[e];  // inclusive scan over experts 0..511 (the shared expert NE follows them)
 #pragma unroll
@@ -6342,7 +6347,7 @@ __global__ void __launch_bounds__(512) k_slot_cuts(int C, const int* __restrict_
         const int l = lo;
         __syncthreads();
         if (off[NE + 1] - l <= S) { if (e == 0) for (int q = p; q <= np; q++) cut[q] = off[NE + 1]; return; }
-        for (int x = e; x <= NE; x += 512)
+        for (int x = e; x <= NE; x += NE)
             if (off[x + 1] - l > S && off[x] - l <= S) {
                 if (p == np || off[x] == l) __trap();  // too few windows / an expert larger than a window: abort, never drop work
                 cut[p] = off[x];

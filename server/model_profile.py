@@ -117,6 +117,16 @@ FAMILIES = {
         preempt_max=8192,         # tool results up to 8K join the shared prefill batches at once
         drop_empty_turns=True, merge_system=True,
     ),
+    "qwen4-35b": dict(
+        served_name="qwen4-35b-a3b-qengine",
+        mtp_k=2,
+        split="1,1",
+        lib="build/libqflash_qwen4.so",
+        vision=False,
+        renderer="qwen4",
+        drop_empty_turns=True,
+        merge_system=True,
+    ),
 }
 
 
@@ -144,6 +154,7 @@ class Profile:
         text = cfg.get("text_config") or cfg
         self.model_type = cfg.get("model_type") or text.get("model_type") or ""
         self.family = ("qwen38-flash-next" if self.model_type.startswith("qwen4_exp") else
+                       "qwen4-35b" if self.model_type in ("qwen4_moe", "qwen4_moe_text") else
                        "glm53-flash" if self.model_type.startswith("glm5_next") else
                        "gptoss" if self.model_type == "gpt_oss" else
                        "inkling" if self.model_type.startswith("inkling2") else "qwen38-27b")
@@ -174,7 +185,7 @@ class Profile:
 
     @property
     def is_flash(self):
-        return self.family == "qwen38-flash-next"
+        return self.family in ("qwen38-flash-next", "qwen4-35b")
 
     def sampling(self, thinking, temperature=None, top_p=None, top_k=None, min_p=None, presence_penalty=None):
         """Server defaults of one mode for requests without them: command line > the model card's for this mode. An
@@ -216,7 +227,7 @@ class Profile:
         if tj.get("truncation") or tj.get("padding"):
             tj["truncation"] = tj["padding"] = None
             notes.append("truncation / padding off")
-        if self.is_flash and not override and (tj.get("pre_tokenizer") != FLASH_PRETOKENIZER
+        if self.family == "qwen38-flash-next" and not override and (tj.get("pre_tokenizer") != FLASH_PRETOKENIZER
                                                 or tj.get("decoder") != FLASH_DECODER):
             tj["pre_tokenizer"] = FLASH_PRETOKENIZER
             tj["decoder"] = FLASH_DECODER
@@ -325,11 +336,11 @@ def merge_leading_system(messages):
 #   when: f(value, args) -> True when the value matters at all (default: always)
 # The README feature matrix (public README "Feature matrix") and list the same facts.
 
-Q27, QFN, DSV4, GLM, GPTOSS, INK = "qwen38-27b", "qwen38-flash-next", "dsv4", "glm53-flash", "gptoss", "inkling"
-MODEL_NAMES = {Q27: "Qwen3.8-27B", QFN: "Qwen3.8-Flash-Next", DSV4: "DeepSeek-V4.1-Flash", GLM: "GLM-5.3-Flash",
-               GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini"}
+Q27, QFN, Q4, DSV4, GLM, GPTOSS, INK = "qwen38-27b", "qwen38-flash-next", "qwen4-35b", "dsv4", "glm53-flash", "gptoss", "inkling"
+MODEL_NAMES = {Q27: "Qwen3.8-27B", QFN: "Qwen3.8-Flash-Next", Q4: "Qwen4-35B-A3B", DSV4: "DeepSeek-V4.1-Flash",
+               GLM: "GLM-5.3-Flash", GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini"}
 ALL = frozenset(MODEL_NAMES)
-QWEN = frozenset({Q27, QFN})
+QWEN = frozenset({Q27, QFN, Q4})
 
 
 _OFF = ("", "0", "off", "false", "no", "none")  # (lsa_map.OFF)
@@ -484,9 +495,10 @@ def _env_row(name):
 def _ignored(row, family, caps):
     """True when the row has no effect: phase 1 (caps None) checks the family, phase 2 the engine's capabilities
     (rows whose family check passed or that have none)."""
+    supported = row.on is None or family in row.on or (family == Q4 and QFN in row.on)
     if caps is None:
-        return row.on is not None and family not in row.on
-    if row.on is not None and family not in row.on:
+        return not supported
+    if not supported:
         return False  # (logged in phase 1)
     return row.cap is not None and not caps.get(row.cap, False)
 

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include "../common.h"
 #include "../kernels/comm.cuh"
@@ -26,6 +27,7 @@
 #include "../kernels/sample.cuh"
 #include "../safetensors.h"
 #include "graph_oom.h"
+#include "model_shape.h"
 
 namespace flash {
 // a thread that drives the workers (the API caller in run() / each(), the rank threads): the only ones that may take
@@ -41,20 +43,23 @@ struct QpUnion {
     int S = 0;                // its key splits
 };
 
-constexpr int H = 2560, HC = 4, RW = HC * H, LAYERS = 48, NE = 512, TOPK = 10, INTER = 640;
-constexpr int VOCAB = 248320, NQ = 24, NKV = 2, HD = 256, ROT = 64;
-constexpr int LNK = 16, LNV = 48, DK = 128, DV = 128;
+constexpr int H = flash_shape::hidden, HC = flash_shape::hc_streams, RW = HC * H;
+constexpr int LAYERS = flash_shape::layers, NE = flash_shape::experts, TOPK = flash_shape::topk;
+constexpr int INTER = flash_shape::intermediate, ROUTER_ROWS = NE + 16, EXPERT_WARPS = NE / 32;
+constexpr int VOCAB = 248320, NQ = flash_shape::query_heads, NKV = 2, HD = 256, ROT = 64;
+constexpr int LNK = 16, LNV = flash_shape::value_heads, DK = 128, DV = 128;
 // row stride (floats) of the DeltaNet a / b projection rows [b: vl][a: vl][pad]: the GEMV writes its whole padded output
 // width (a multiple of 16), so the rows must be that wide. 2 vl is 32 / 48 on 3 / 2 cards (no pad) but 24 on 4 cards,
 // where a 24-float stride let row t's 8 pad outputs land on row t + 1's first 8 b values (race)
 __host__ __device__ constexpr int dn_ab_ld(int vl) { return (2 * vl + 15) / 16 * 16; }
-constexpr int LOWRANK = 320, HCD_ROWS = 336, HCU_K = 384;  // Wd + 4 inject rows (pad 16), Wu K padded to g128
+constexpr int LOWRANK = flash_shape::hc_low_rank, HCD_ROWS = LOWRANK + 16, HCU_K = (LOWRANK + 127) / 128 * 128;
 constexpr int IDX_NH = 4, IDX_HD = 128, IDX_BUDGET = 2048, IDX_R = 4, IDX_TOPB = IDX_BUDGET / IDX_R;
 // raw indexer keys by position mod IDX_TAIL: a verify forward writes up to MAXP rows past the accepted end, so with a
 // ring of 4 the keys of a rejected row (pos + 4) overwrote the accepted ones (pos) its block still needed (the block's
 // pooled key went wrong for good); 32 >= 4 + MAXP keeps every key a pooling reads
 constexpr int IDX_TAIL = 32;
-constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 160, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = 2500012;
+constexpr int PLE_LAYER = flash_shape::ple_layer, PLE_HEADS = flash_shape::ngram_heads;
+constexpr int PLE_DIM = flash_shape::ngram_dim, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = flash_shape::ngram_rows;
 constexpr int PFM = 512;               // rows per prefill chunk
 // rows of one prefill collective (all-reduce + HC on own rows + row all-gather) at most: a collective covers whole
 // mixer chunks (FLASH_ARU, default 2 chunks), the MoE half runs per collective unit (prefill-r2)
@@ -134,7 +139,7 @@ long long kv_ram_plan();
 // YaRN RoPE scaling (opt-in; model card: rope_type yarn, factor 4.0, original_max_position_embeddings 262144):
 // FLASH_YARN=<factor> (0 / 1: off), else the factor the caller set for a context above the native one (context /
 // 262,144; set_yarn_factor before the Workers are made). Contexts above 262,144 need FLASH_KV=ram.
-constexpr int NATIVE_CTX = 262144;
+constexpr int NATIVE_CTX = flash_shape::native_context;
 void set_yarn_factor(double f);
 // host memory the engine will register after load (the archive + pinned-prefix budget, issue #3): its GPU mappings
 // cost FLASH_PIN_VRAM_MB_PER_GB (2.0, measured: 4 KB GPU pages, THP or not) per GB on every card, charged to the
@@ -295,6 +300,7 @@ struct NgramDev {          // n-gram table for the device-side gather (pinned + 
     const bf16* shard[128];
     const uint8_t* q8[128];  // INT8 table (FLASH_NGRAM=int8): rows of 160 int8 + fp16 scale (NGRAM_Q8_ROW bytes)
     int is8 = 0;
+    float fp8_scale = 1.f;
     // FLASH_NGRAM_STAGE=1 (table not pinned): the step's row ids go to the host (req, mapped), a host thread copies the
     // rows into the mapped staging buffer (stage, [MAXM * 16][NGRAM_Q8_ROW]) and the kernels read them from there
     long long* req = nullptr;
@@ -323,21 +329,32 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
 // stay allocated: never freed while pinned). bytes: the buffer's size; piece_ms: the longest unregister; bad: failed pieces.
 bool unpin_host(const void* ret, const std::atomic<bool>* stop, size_t* bytes, double* piece_ms = nullptr, int* bad = nullptr);
 
-constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale)
+// Qwen4 uses raw E4M3 bytes with one scale for the entire table.
+constexpr int NGRAM_Q8_ROW = PLE_DIM + (flash_shape::qwen4 ? 0 : 2);
+inline __host__ __device__ bf16 ngram_fp8_value(uint8_t code, float scale) {
+    __nv_fp8_e4m3 x;
+    x.__x = code;
+    return __float2bfloat16(static_cast<float>(x) * scale);
+}
 struct HostTables {        // shared by the workers (host memory)
     const bf16* embed = nullptr;     // mapped pinned [vocab][2560]
     std::vector<const bf16*> ngram;  // 128 shards [2500012][160] (mmap)
     std::vector<const uint8_t*> ngram8;  // FLASH_NGRAM=int8: 128 shards [2500012][162] (tools/convert_ngram_int8.py)
     long long mult[3] = {0, 0, 0};
     long long vsz[PLE_HEADS] = {}, voff[PLE_HEADS] = {};
+    float fp8_scale = 1.f;
     // one table row -> out[160] (bf16), from the INT8 table when it is loaded
     void row(long long r, bf16* out) const {
         if (!ngram8.empty()) {
             const uint8_t* q = ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * NGRAM_Q8_ROW;
-            __half_raw hr;
-            hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-            const float sc = __half2float(__half(hr));
-            for (int i = 0; i < PLE_DIM; i++) out[i] = __float2bfloat16((float)(int8_t)q[i] * sc);
+            if constexpr (flash_shape::qwen4) {
+                for (int i = 0; i < PLE_DIM; i++) out[i] = ngram_fp8_value(q[i], fp8_scale);
+            } else {
+                __half_raw hr;
+                hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
+                const float sc = __half2float(__half(hr));
+                for (int i = 0; i < PLE_DIM; i++) out[i] = __float2bfloat16((float)(int8_t)q[i] * sc);
+            }
         } else {
             memcpy(out, ngram[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * PLE_DIM, PLE_DIM * 2);
         }
@@ -1229,6 +1246,7 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     void set_card_share(double f) { card_share_ = std::clamp(f, 0.05, 1.0); }
     void set_card_workers(int n) { card_workers_ = std::max(1, n); }  // workers on this card (the graph budget is split)
   private:
+    size_t smem_limit_ = 0;  // opt-in bytes per CUDA block on this device
     int dev_, max_ctx_, rows_ = 0;  // owned KV rows per card (the pool: logical rows when streaming)
     // KV streaming (FLASH_KV_STREAM): rows_ = logical pool rows (FLASH_KV_STREAM_CTX positions, host memory), srows_ =
     // rows of one sequence of max_ctx (selection buffers, device K / V arrays: block cache + expert-cache tail),

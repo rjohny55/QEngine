@@ -22,6 +22,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "model_shape.h"
 
 namespace flash_pp {
 
@@ -45,10 +46,10 @@ inline bool parse_par(const char* s, Par* out, std::string* err = nullptr, bool 
 }
 
 // ---------------------------------------------------------------- model shape (mirrors flash.h; static_asserts there)
-constexpr int kLayers = 48;
+constexpr int kLayers = flash_shape::layers;
 constexpr int kQsaEvery = 4;   // layers 3, 7, ..., 47 are QSA (full attention), the others DeltaNet
-constexpr int kPleLayer = 1;   // the n-gram embedding (PLE) block sits in layer 1
-constexpr int kRW = 4 * 2560;  // the hyper-connection residual row (4 streams x 2560) crossing a stage boundary
+constexpr int kPleLayer = flash_shape::ple_layer;
+constexpr int kRW = flash_shape::hc_streams * flash_shape::hidden;
 constexpr double kHopBytesPerRow = (double)kRW * 4;  // fp32: 40,960 B per token per boundary
 inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 

@@ -19,7 +19,13 @@
 #include <cerrno>
 #include <csignal>
 #include <limits.h>
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#else
+// The runtime exports these APIs even in CUDA distributions without the optional header.
+extern "C" cudaError_t CUDARTAPI cudaProfilerStart(void);
+extern "C" cudaError_t CUDARTAPI cudaProfilerStop(void);
+#endif
 #include <sys/mman.h>
 #include <malloc.h>
 #include <unistd.h>
@@ -3173,6 +3179,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // more than 3 cards: TP (TP4) only when FLASH_PAR=tp asks for it; a fallback that would land there refuses the
         // start instead (review pp M1: TP4 is opt-in and unverified)
         const int ndev = (int)split(devices && *devices ? devices : "0,1,2", ',').size();
+        if constexpr (flash_shape::qwen4) {
+            if (ndev != 2 || (par != flash_pp::Par::AUTO && par != flash_pp::Par::TP)) {
+                fprintf(stderr, "qwen4: the native text build requires two GPU ranks in TP mode\n");
+                return nullptr;
+            }
+            par = flash_pp::Par::TP;
+        }
         auto refuse4 = [&](const char* what) {
             fprintf(stderr, "qflash: %s; on %d cards the parallel mode is pp (pipeline stages): not started\n", what, ndev);
         };
@@ -3229,6 +3242,15 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     const std::string model = model_dir;
     for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) e->devs.push_back(std::stoi(x));
     e->ng = e->devs.size();
+    if constexpr (flash_shape::qwen4) {
+        if (e->devs[0] == e->devs[1] ||
+            access((model + "/qengine-ngram-fp8.safetensors").c_str(), R_OK) != 0 ||
+            access((model + "/qengine-layer-00.safetensors").c_str(), R_OK) != 0) {
+            fprintf(stderr, "qwen4: select two distinct GPUs and prepare the checkpoint with tools/convert_qwen4_35b.py\n");
+            delete e;
+            return nullptr;
+        }
+    }
     std::vector<std::vector<int>> groups;  // PP x TP: the stages' cards
     if (pptp) {
         std::string err;
@@ -3328,16 +3350,23 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         closedir(d);
     }
     e->mst.open(model + "/mtp.safetensors");
-    e->mst.open(model + "/mtp-int4.safetensors");
+    if constexpr (!flash_shape::qwen4)
+        e->mst.open(model + "/mtp-int4.safetensors");
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
     // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one
     const char* ngv = env_str("FLASH_NGRAM");
-    const bool ng8 = ngv ? !strcmp(ngv, "int8") : e->st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0");
+    const bool ng8 = flash_shape::qwen4 || (ngv ? !strcmp(ngv, "int8") : e->st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0"));
     {
         const TensorInfo& emb = e->st.get("model.language_model.embed_tokens.weight");
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
+        if constexpr (flash_shape::qwen4) {
+            const auto& scale = e->st.get(pe + "ngram_fp8_scale");
+            CHECK(scale.dtype == "F32" && scale.nbytes == sizeof(float), "qwen4: expected one FP32 FP8 table scale");
+            memcpy(&e->ht.fp8_scale, scale.data, sizeof(float));
+            e->ngd.fp8_scale = e->ht.fp8_scale;
+        }
         for (int i = 0; i < 128; i++) {
             if (ng8) e->ht.ngram8.push_back((const uint8_t*)e->st.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
             else e->ht.ngram.push_back((const bf16*)e->st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
@@ -3911,7 +3940,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     memcpy(e->ngd.vsz, e->ht.vsz, sizeof(e->ngd.vsz));
     memcpy(e->ngd.voff, e->ht.voff, sizeof(e->ngd.voff));
     fprintf(stderr, "[qflash %.0fs] n-gram table %s %s (%.1f GB, %.1f s, overlapped with the weight load)\n", secs(),
-            ng8 ? "INT8" : "BF16", !e->ng_pinned ? "mapped, not pinned (page cache)" : "pinned",
+            flash_shape::qwen4 ? "FP8" : (ng8 ? "INT8" : "BF16"),
+            !e->ng_pinned ? "mapped, not pinned (page cache)" : "pinned",
             ng_bytes / 1e9, ng_secs);
     for (int r = 0; r < e->ng; r++) {
         for (int g = 0; g < e->ng && !e->ppb; g++) {

@@ -119,6 +119,15 @@ target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(qflash qe_build_id)
 
+option(QE_BUILD_QWEN4_35B "Build the native text engine for Qwen4-35B-A3B" OFF)
+if(QE_BUILD_QWEN4_35B)
+  add_library(qflash_qwen4 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  target_include_directories(qflash_qwen4 PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_compile_definitions(qflash_qwen4 PRIVATE QE_QWEN4_35B=1)
+  target_link_libraries(qflash_qwen4 PRIVATE CUDA::cudart CUDA::cuda_driver)
+  add_dependencies(qflash_qwen4 qe_build_id)
+endif()
+
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit)
@@ -136,8 +145,30 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
   endif()
 endforeach()
 
-# GLM-5.3-Flash engine; only where src/glm is present
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_compat_unit.cu)
+  add_executable(cuda_compat_unit tests/cuda_compat_unit.cu)
+  target_include_directories(cuda_compat_unit PRIVATE src)
+  add_test(NAME cuda_compat_unit COMMAND cuda_compat_unit)
+  set_tests_properties(cuda_compat_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+endif()
+
+# GLM uses Ampere instructions, including BF16 MMA and cp.async.
+option(QE_BUILD_GLM "Build the GLM-5.3-Flash engine" ON)
+set(_qe_glm_archs "")
+if(QE_BUILD_GLM)
+  foreach(arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if(arch MATCHES "^([0-9]+[a-z]?)(-real|-virtual)?$")
+      if(CMAKE_MATCH_1 VERSION_GREATER_EQUAL 80)
+        list(APPEND _qe_glm_archs "${arch}")
+      endif()
+    else()
+      # CMake's symbolic architecture sets can include pre-Ampere devices.
+      list(APPEND _qe_glm_archs 86)
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _qe_glm_archs)
+endif()
+if(_qe_glm_archs AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu)
   find_package(CUDAToolkit REQUIRED COMPONENTS cublas)
   # [glm-rel-isa] portable CPU lane: no -march anywhere (plain x86-64); the lane kernels (glm_cpu_isa.cpp) are built
   # twice, AVX-512 (the Zen 4 set) and AVX2 (x86-64-v3), picked at lane start from cpuid (GLM_CPU_ISA=avx2 forces AVX2);
@@ -152,6 +183,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu)
   target_compile_definitions(glm_cpu_avx512 PRIVATE GLM_ISA_AVX512=1)
   target_compile_definitions(glm_cpu_avx2 PRIVATE GLM_ISA_AVX512=0)
   add_library(qglm SHARED src/glm/glm.cu src/glm/glm_kernels.cu src/glm/glm_step.cu src/glm/glm_ar.cu src/glm/glm_moe8.cu src/glm/glm_gemm8.cu src/glm/glm_cpu.cpp $<TARGET_OBJECTS:glm_cpu_avx512> $<TARGET_OBJECTS:glm_cpu_avx2> src/glm/glm_plan.cpp src/glm/glm_capi.cpp src/glm/glm_ckpt.cu src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  set_target_properties(qglm PROPERTIES CUDA_ARCHITECTURES "${_qe_glm_archs}")
   target_include_directories(qglm PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   add_dependencies(qglm qe_build_id)
   target_compile_definitions(qglm PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")

@@ -228,6 +228,7 @@ the `[qflash] parallel mode` line and the `host RAM plan` line are what I need t
 
 Details, on [docs/hardware.md](docs/hardware.md):
 
+- NeithOS CUDA targets for [CMP 50HX / SM75](docs/sm75.md) and [CMP 170HX / SM80](docs/sm80.md).
 - <a id="gpus"></a>[GPUs](docs/hardware.md#gpus): what has run where, cards per model, smaller cards, the 27B 4-bit KV cache, GPU selection
 - <a id="with-and-without-gpu-p2p"></a>[With and without GPU P2P](docs/hardware.md#with-and-without-gpu-p2p)
 - <a id="parallel-mode-flash-next-flash_par"></a>[Parallel mode (Flash-Next, `FLASH_PAR`)](docs/hardware.md#parallel-mode-flash-next-flash_par), <a id="4-or-more-cards"></a>[4 or more cards](docs/hardware.md#4-or-more-cards)

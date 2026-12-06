@@ -5507,7 +5507,7 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
         static const int dnf_prep2 = env_int("QE_DNF_PREP2", 0);
 #endif
         static const bool dnf_chk = env_int("QE_DNF_CHECK", 0) != 0;
-        if (dnf && cmin > 0 && m >= cmin && dn_ab_ld(vl) == 2 * vl) {
+        if (dnf && cmin > 0 && m >= cmin && dn_ab_ld(vl) == 2 * vl && ::dn_chunk_supported()) {
             float* o = gates_;
             k_dn_rec_d<<<dim3(vl, 16), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, L.S, L.rec_pend,
                                                        posd_ + 1, stepc_, o, 0, true);

@@ -10,6 +10,7 @@
 // the chunk uses bytes [8s, 8s + 8) of the lane's 16 (b0 = block 2s, b1 = block 2s + 1).
 // Scales: {sx, -M sx} per (row, G-group) (sx = the scale of the true activation, the XH factor 16 included).
 // Rows are stored in place of the XH rows: row r's XQ bytes at xq + r * XQ_LD, its scales at xqs + r * XQS_LD.
+#include "kernels/cuda_compat.cuh"
 #include "flash_kernels.cuh"
 
 namespace flash {
@@ -19,16 +20,11 @@ constexpr float kQMagic = 12582912.f;  // 1.5 * 2^23
 constexpr uint32_t kQMagicBits = 0x4B400000u;
 
 __device__ __forceinline__ void q_mma(uint32_t c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_int8<false>(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ void q_mma_init(uint32_t c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(kQMagicBits));
+    c[0] = c[1] = c[2] = c[3] = kQMagicBits;
+    q_mma(c, a, b0, b1);
 }
 // 4 nibbles (u = w + 8 at bits 0, 8, 16, 24) -> 4 signed int8 bytes w
 __device__ __forceinline__ uint32_t q_nib4(uint32_t q) {
@@ -150,8 +146,7 @@ constexpr int GQ_TT = 64, GQ_KS = 128, GQ_NST = 4;
 __device__ __forceinline__ void mb_wait(unsigned bar, unsigned par) {
     uint32_t ok;
     do {
-        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                     : "=r"(ok) : "r"(bar), "r"(par) : "memory");
+        ok = qe::cuda_compat::barrier_ready(bar, par);
     } while (!ok);
 }
 // MB ([q4g-gumb]): the activation stages guarded by mbarriers at bar (full[NST]: every thread's cp.async arrives,
@@ -183,7 +178,7 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
             for (int p2 = 0; p2 < 2; p2++) {
                 const int p = 2 * st_h + p2, ps = p ^ ((st_r & 1) << 2);
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&xs[b][st_r][ps * 16]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xrow + ks * KS + p * 16));
+                qe::cuda_compat::copy_to_shared<16>(dst, xrow + ks * KS + p * 16);
             }
         }
         // the token's scales: L2 only (.cg / ld.cg), never L1. They live in the XH rows k_xh_to_q quantized in place
@@ -193,22 +188,22 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         if ((int)threadIdx.x < 8 * NTT) {
             if constexpr (SUB == 2) {
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&ss[b][threadIdx.x][0]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(srow + ks * SUB));
+                qe::cuda_compat::copy_to_shared<16>(dst, srow + ks * SUB);
             } else {
 #pragma unroll
                 for (int s = 0; s < SUB; s++) ss[b][threadIdx.x][s] = __ldcg(srow + ks * SUB + s);
             }
         }
-        if (MB) asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar + 8 * b) : "memory");
-        else asm volatile("cp.async.commit_group;");
+        if (MB) qe::cuda_compat::barrier_arrive_after_copy(bar + 8 * b);
+        else qe::cuda_compat::copy_commit();
     };
     static_assert(!MB || G == 64, "MB: the scales go by cp.async (SUB == 2)");
     if (MB) {
         __syncthreads();  // the previous job of this block is done with the buffers and barriers
         if (threadIdx.x == 0)
             for (int b = 0; b < NST; b++) {
-                asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + 8 * b), "r"(256));
-                asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + 8 * (NST + b)), "r"(8));
+                qe::cuda_compat::barrier_init(bar + 8 * b, 256);
+                qe::cuda_compat::barrier_init(bar + 8 * (NST + b), 8);
             }
         __syncthreads();
     }
@@ -253,10 +248,10 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         }
         if (MB) mb_wait(bar + 8 * b, (ks / NST) & 1);
         else {
-            asm volatile("cp.async.wait_group %0;" ::"n"(NST - 2));
+            qe::cuda_compat::copy_wait<NST - 2>();
             __syncthreads();
             if (ks + NST - 1 < NKS) stage(ks + NST - 1);
-            else asm volatile("cp.async.commit_group;");  // keep the group count in step
+            else qe::cuda_compat::copy_commit();  // keep the group count in step
         }
         uint32_t ci[WT][NTT][4];  // integer sums of the current activation group (+ M)
 #pragma unroll
@@ -327,14 +322,14 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         }
         if (MB) {
             __syncwarp();
-            if (lane == 0) asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(bar + 8 * (NST + b)) : "memory");
+            if (lane == 0) qe::cuda_compat::barrier_arrive(bar + 8 * (NST + b));
             if (ks + NST - 1 < NKS) {
                 if (ks >= 1) mb_wait(bar + 8 * (NST + (ks - 1) % NST), ((ks - 1) / NST) & 1);
                 stage(ks + NST - 1);
             }
         }
     }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();  // the next job of this block restages the buffers
 #pragma unroll
     for (int a = 0; a < WT; a++) {
@@ -563,7 +558,7 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
         const int k = i / (R * 8), r = (i >> 3) % R, p = i & 7;
         const unsigned char* src = actb + (size_t)(pjs[k].aoff + (r < pn ? r : 0)) * GRP * 2 + p * 16;
         const unsigned dst = (unsigned)__cvta_generic_to_shared(xs + (k * DN2_TT + r) * 128 + ((p ^ (r & 7)) * 16));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src));
+        qe::cuda_compat::copy_to_shared<16>(dst, src);
     }
     for (int i = threadIdx.x; i < ngj * R; i += blockDim.x) {
         const int k = i / R, r = i % R;
@@ -571,9 +566,9 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
         const unsigned dst = (unsigned)__cvta_generic_to_shared(xsc + k * DN2_TT + r);
         // (review2 L3) the 8 scale bytes through L2 only (.cg, 16-byte slot, src-size 8: the rest zero-filled): the row was
         // fp16 activations until k_act_to_q rewrote it in place, so an L1 line of the old bytes must not serve it
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 8;" ::"r"(dst), "l"(src));
+        qe::cuda_compat::copy_to_shared<16>(dst, src, 8);
     }
-    asm volatile("cp.async.commit_group;");
+    qe::cuda_compat::copy_commit();
     // first step's weights while the activations land
     constexpr int NT = H / 16, TPW = NT / 8;  // tiles, tiles per warp
     const int nst = TPW * ngj;
@@ -588,7 +583,7 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
     uint4 wn0, wn1;
     float sn0, sn8;
     ldw(0, wn0, wn1, sn0, sn8);
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();
     float acc[NTT][4];
     for (int it = 0; it < nst; it++) {
@@ -820,10 +815,10 @@ __global__ void __launch_bounds__(256) k_dn_out_r8w(const float* __restrict__ o,
 // 82 SMs, 232 of 96 rows = 2.8); each output's arithmetic (k order, MMA, rescale) is the same for every TA ([fp-rq]).
 constexpr int RQ_TB = 128, RQ_NB = 128, RQ_NST = 3;
 template <int TA> __host__ __device__ constexpr size_t rq_stage() { return (size_t)32 * TA * 128 + (size_t)RQ_TB * 128 + (size_t)RQ_TB * 8; }  // weights, x, scales
-template <int TA> __host__ __device__ constexpr size_t rq_smem() { return RQ_NST * rq_stage<TA>(); }
+template <int TA, int NST = RQ_NST> __host__ __device__ constexpr size_t rq_smem() { return NST * rq_stage<TA>(); }
 constexpr size_t RQ_STAGE = rq_stage<4>();
 constexpr size_t RQ_SMEM = rq_smem<4>();
-template <int TA>
+template <int TA, int NST = RQ_NST>
 __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq, const bf16* __restrict__ ws, int K, int N,
                                                    const int8_t* __restrict__ xq, const float2* __restrict__ xsc,
                                                    float* __restrict__ y, int ldy, int m) {
@@ -838,7 +833,7 @@ __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq
     auto sx_ = [&](int b) { return rq_smem + b * STG + NB * 128; };
     auto ss_ = [&](int b) { return reinterpret_cast<float2*>(rq_smem + b * STG + NB * 128 + RQ_TB * 128); };
     auto stage = [&](int ks) {
-        const int b = ks % RQ_NST;
+        const int b = ks % NST;
         // weights: 2 TA tiles x 128 pieces of 16 B (tile-major, as in global); 256 TA pieces, TA per thread
 #pragma unroll
         for (int i = 0; i < TA; i++) {
@@ -846,7 +841,7 @@ __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq
             const int T = min(nb0 + tl_, ntile - 1);
             const uint4* src = wq + ((size_t)T * gl + ks * 4) * 32 + w;
             const unsigned dst = (unsigned)__cvta_generic_to_shared(sw_(b) + pc * 16);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src));
+            qe::cuda_compat::copy_to_shared<16>(dst, src);
         }
         // x: 128 tokens x 8 pieces; 1024 pieces, 4 per thread; piece p of row r at p ^ ((r & 1) << 2)
 #pragma unroll
@@ -854,14 +849,14 @@ __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq
             const int pc = threadIdx.x + 256 * i, r = pc >> 3, p = pc & 7;
             const int t = min(t0 + r, m - 1);
             const unsigned dst = (unsigned)__cvta_generic_to_shared(sx_(b) + r * 128 + ((p ^ ((r & 1) << 2)) * 16));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xq + (size_t)t * K + ks * 128 + p * 16));
+            qe::cuda_compat::copy_to_shared<16>(dst, xq + (size_t)t * K + ks * 128 + p * 16);
         }
         if (threadIdx.x < RQ_TB) {
             const int t = min(t0 + (int)threadIdx.x, m - 1);
             const unsigned dst = (unsigned)__cvta_generic_to_shared(ss_(b) + threadIdx.x);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(dst), "l"(xsc + (size_t)t * nks + ks));
+            qe::cuda_compat::copy_to_shared<8>(dst, xsc + (size_t)t * nks + ks);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     float acc[TA][4][4];
 #pragma unroll
@@ -869,15 +864,15 @@ __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq
 #pragma unroll
         for (int j = 0; j < 4; j++) acc[a][j][0] = acc[a][j][1] = acc[a][j][2] = acc[a][j][3] = 0.f;
 #pragma unroll
-    for (int s = 0; s < RQ_NST - 1; s++)
+    for (int s = 0; s < NST - 1; s++)
         if (s < nks) stage(s);
-        else asm volatile("cp.async.commit_group;");
+        else qe::cuda_compat::copy_commit();
     for (int ks = 0; ks < nks; ks++) {
-        const int b = ks % RQ_NST;
-        asm volatile("cp.async.wait_group %0;" ::"n"(RQ_NST - 2));
+        const int b = ks % NST;
+        qe::cuda_compat::copy_wait<NST - 2>();
         __syncthreads();
-        if (ks + RQ_NST - 1 < nks) stage(ks + RQ_NST - 1);
-        else asm volatile("cp.async.commit_group;");
+        if (ks + NST - 1 < nks) stage(ks + NST - 1);
+        else qe::cuda_compat::copy_commit();
         // weight scales of this stage (rows g, g + 8 of the warp's 4 tiles)
         float sw0[TA], sw8[TA];
 #pragma unroll
@@ -931,7 +926,7 @@ __global__ void __launch_bounds__(256, 1) k_rows_qt(const uint4* __restrict__ wq
             }
         }
     }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
 #pragma unroll
     for (int a = 0; a < TA; a++) {
         const int T = nb0 + TA * wn + a;
@@ -963,12 +958,10 @@ constexpr size_t RM_SMEM = RM_NST * RM_STAGE + RM_NST * RM_WSS + 16 * RM_NST;
 static_assert(RM_SMEM <= 99 * 1024, "k_rows_qm: dynamic shared memory above the sm_86 opt-in maximum (review2 L1)");
 __device__ __forceinline__ void rm_wait(unsigned bar, unsigned par, int nsl) {
     uint32_t ok;
-    asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                 : "=r"(ok) : "r"(bar), "r"(par) : "memory");
+    ok = qe::cuda_compat::barrier_ready(bar, par);
     while (!ok) {
         if (nsl) __nanosleep(nsl);
-        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                     : "=r"(ok) : "r"(bar), "r"(par) : "memory");
+        ok = qe::cuda_compat::barrier_ready(bar, par);
     }
 }
 template <int NSL = 0, int V = 2>
@@ -986,8 +979,8 @@ __global__ void __launch_bounds__(256, 1) k_rows_qm(const uint4* __restrict__ wq
     const unsigned bar0 = wss0 + NST * RM_WSS;      // full[NST], empty[NST]
     if (threadIdx.x == 0)
         for (int b = 0; b < NST; b++) {
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar0 + 8 * b), "r"(256));
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar0 + 8 * (NST + b)), "r"(8));
+            qe::cuda_compat::barrier_init(bar0 + 8 * b, 256);
+            qe::cuda_compat::barrier_init(bar0 + 8 * (NST + b), 8);
         }
     // per-thread load sources (stage 0) and shared destinations (buffer 0)
     const uint4* wsrc[TA];
@@ -1015,15 +1008,14 @@ __global__ void __launch_bounds__(256, 1) k_rows_qm(const uint4* __restrict__ wq
         const unsigned bo = (unsigned)((ks % NST) * RM_STAGE);
 #pragma unroll
         for (int i = 0; i < TA; i++)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(wdst[i] + bo), "l"(wsrc[i] + ks * 128));
+            qe::cuda_compat::copy_to_shared<16>(wdst[i] + bo, wsrc[i] + ks * 128);
 #pragma unroll
         for (int i = 0; i < 4; i++)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(xdst[i] + bo), "l"(xsrc[i] + ks * 128));
-        if (threadIdx.x < RQ_TB) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(sdst + bo), "l"(ssrc + 2 * ks));
+            qe::cuda_compat::copy_to_shared<16>(xdst[i] + bo, xsrc[i] + ks * 128);
+        if (threadIdx.x < RQ_TB) qe::cuda_compat::copy_to_shared<4>(sdst + bo, ssrc + 2 * ks);
         if (V == 2 && threadIdx.x >= 240)
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(wss0 + (unsigned)((ks % NST) * RM_WSS) + (threadIdx.x - 240) * 16),
-                         "l"(wssrc + ks * 16));
-        asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar0 + 8 * (ks % NST)) : "memory");
+            qe::cuda_compat::copy_to_shared<16>(wss0 + (unsigned)((ks % NST) * RM_WSS) + (threadIdx.x - 240) * 16, wssrc + ks * 16);
+        qe::cuda_compat::barrier_arrive_after_copy(bar0 + 8 * (ks % NST));
     };
     float acc[TA][4][4];
 #pragma unroll
@@ -1107,7 +1099,7 @@ __global__ void __launch_bounds__(256, 1) k_rows_qm(const uint4* __restrict__ wq
         }
         // this warp is done with buffer b
         __syncwarp();
-        if (lane == 0) asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(bar0 + 8 * (NST + b)) : "memory");
+        if (lane == 0) qe::cuda_compat::barrier_arrive(bar0 + 8 * (NST + b));
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             const float m0 = -kQMagic * sx0[j], m1 = -kQMagic * sx1[j];
@@ -1401,7 +1393,7 @@ __global__ void __launch_bounds__(QP_W * 32, 1) k_qsa_pfsel(const float* __restr
                     unsigned char* dp = scl ? rb + 2 * QP_KT * (HD / 2) + ((size_t)kv * QP_KT + key) * 16
                                             : rb + ((size_t)kv * QP_KT + key) * (HD / 2) + c * 16;
                     const unsigned dst = (unsigned)__cvta_generic_to_shared(dp);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(msk ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(dst, src, msk ? 16 : 0);
                 }
             }
             if (threadIdx.x < QP_KT) {
@@ -1425,7 +1417,7 @@ __global__ void __launch_bounds__(QP_W * 32, 1) k_qsa_pfsel(const float* __restr
                     kv_rowp<false>(km, kc, vc, ks, vs, rb0, msk ? kr : 0, kvh, k8, v8, s0, s1);
                     const uint8_t* src = (kv ? v8 : k8) + c * 16;
                     const unsigned dst = (unsigned)__cvta_generic_to_shared(rb + ((size_t)kv * QP_KT + key) * HD + c * 16);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(msk ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(dst, src, msk ? 16 : 0);
                 }
             }
             if (threadIdx.x < 2 * QP_KT) {
@@ -1438,11 +1430,11 @@ __global__ void __launch_bounds__(QP_W * 32, 1) k_qsa_pfsel(const float* __restr
                 kv_rowp(km, kc, vc, ks, vs, rb0, msk ? kr : 0, kvh, k8, v8, s0, s1);
                 const float* src = kv ? s1 : s0;
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(rm + kv * QP_KT + key);
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(msk ? 4 : 0));
+                qe::cuda_compat::copy_to_shared<4>(dst, src, msk ? 4 : 0);
                 if (kv == 0) rm[2 * QP_KT + key] = __uint_as_float(msk);
             }
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     // ring slot of `tile` -> fp16 buffer buf (fp8 widened exactly; scales x 256)
     auto convert = [&](int tile, int buf) {
@@ -1498,7 +1490,7 @@ __global__ void __launch_bounds__(QP_W * 32, 1) k_qsa_pfsel(const float* __restr
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 #pragma unroll
     for (int s2 = 0; s2 < QP_NST - 1; s2++) issue(tile0 + s2);
-    asm volatile("cp.async.wait_group %0;" ::"n"(QP_NST - 2));
+    qe::cuda_compat::copy_wait<QP_NST - 2>();
     __syncthreads();
     if (tile0 < tile1) convert(tile0, 0);
     __syncthreads();
@@ -1604,12 +1596,12 @@ __global__ void __launch_bounds__(QP_W * 32, 1) k_qsa_pfsel(const float* __restr
                 mma16(o[2 * dp + 1], a, b[2], b[3]);
             }
         }
-        asm volatile("cp.async.wait_group %0;" ::"n"(QP_NST - 2));
+        qe::cuda_compat::copy_wait<QP_NST - 2>();
         __syncthreads();
         if (tile + 1 < tile1) convert(tile + 1, buf ^ 1);
         __syncthreads();
     }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
 #pragma unroll
     for (int x = 1; x <= 2; x <<= 1) {
         l0 += __shfl_xor_sync(0xffffffffu, l0, x);

@@ -1525,6 +1525,7 @@ private:
     float* pfwl_ = nullptr;
     __half* pfact_ = nullptr;
     size_t pfact_bytes_ = 0;
+    int smem_limit_ = 0;
     bool rq_attr_ = false;
     int rq_sms_ = 82;  // SMs of this card (rows8 block-width pick)
     int gprio_rows_ = 0;  // rows of the prompt batch being captured (inst_graph: node priorities for big batches)

@@ -9,15 +9,17 @@
 #   docker build -t qengine .                       # with vision (torch, ~+4 GB)
 #   docker build -t qengine --build-arg VISION=0 .  # text only, no torch
 #   docker build -t qengine --build-arg CUDA_ARCHS=86 .  # RTX 3090 code only (faster build)
+#   docker build -t qengine:cmp170 --build-arg CUDA_ARCHS=80 --build-arg VISION=0 .
+#   docker build -t qengine:cmp50 --build-arg CUDA_ARCHS=75 --build-arg QE_BUILD_GLM=OFF --build-arg VISION=0 .  # experimental Turing
 
 ARG CUDA_VERSION=13.1.1
 ARG UBUNTU=ubuntu24.04
 
 # ---------------------------------------------------------------- build: libqengine.so
 FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
-# 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
-# (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
-ARG CUDA_ARCHS="86;89;120"
+# 80 = GA100, 86 = RTX 3000 series, 89 = RTX 4000 series, 120 = RTX 5000 series.
+ARG CUDA_ARCHS="80;86;89;120"
+ARG QE_BUILD_GLM=ON
 # the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
 ARG REVISION=unknown
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
@@ -28,7 +30,7 @@ COPY src ./src
 # same flags as CMakeLists (Release) plus the GPU list above; g++-15 is not in Ubuntu 24.04, so the distro
 # GCC 13 (supported by nvcc 13.1) is used
 RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
-      "-DQE_GIT_HASH=${REVISION}" \
+      "-DQE_GIT_HASH=${REVISION}" "-DQE_BUILD_GLM=${QE_BUILD_GLM}" \
     && cmake --build build
 # DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code): built when the source tree
 # has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either way

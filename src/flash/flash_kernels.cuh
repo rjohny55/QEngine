@@ -2,6 +2,7 @@
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 // Flash-Next specific kernels (first version: correctness first, decode rows m <= MAXM processed together
 // where rows are independent and sequentially where they are not: conv / recurrent state / indexer tail).
+#include "kernels/cuda_compat.cuh"
 #include <cuda_fp8.h>
 #include <cassert>
 
@@ -295,8 +296,7 @@ __device__ __forceinline__ uint32_t s8x2_f16(uint32_t t) {
     return *reinterpret_cast<uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_fp16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 __device__ __forceinline__ void a_from_w8(uint32_t lo, uint32_t hi, uint32_t a[4]) {
     a[0] = s8x2_f16(__byte_perm(lo, 0, 0x4140));
@@ -2716,11 +2716,11 @@ __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ 
         const int b = i >> 4, c = i & 15;
         const unsigned dst = (unsigned)__cvta_generic_to_shared(Ks + b * IT_SROW + c * 8);
         if (b0 + b < min(lbmax, nlbl))  // (live blocks only: no read past the tile's last visible block, review L1)
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(ikb + (size_t)(b0 + b) * IDX_HD + c * 8));
+            qe::cuda_compat::copy_to_shared<16>(dst, ikb + (size_t)(b0 + b) * IDX_HD + c * 8);
         else
             *reinterpret_cast<uint4*>(Ks + b * IT_SROW + c * 8) = make_uint4(0u, 0u, 0u, 0u);
     }
-    asm volatile("cp.async.commit_group;");
+    qe::cuda_compat::copy_commit();
     // q fragments while the keys land: q-rows g (row rr0 = g >> 2, head g & 3) and g + 8 (row 2 + (g >> 2))
     const int rw0 = r0 + 4 * warp;  // this warp's first row
     const int h = g & 3, ra = rw0 + (g >> 2), rb = rw0 + 2 + (g >> 2);
@@ -2738,7 +2738,7 @@ __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ 
             ah[kk][e] = bf2_pack(hx, hy);
             al[kk][e] = bf2_pack(v.x - hx, v.y - hy);
         }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();
     const float rs = rsqrtf((float)IDX_HD);
     const int posa = *pos0 + ra, posb = *pos0 + rb;
@@ -3730,7 +3730,7 @@ __global__ void __launch_bounds__(128) k_qsa_attn_tc(const float* __restrict__ q
     const int r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     float o[HD / 8][4];
 #pragma unroll
     for (int j = 0; j < HD / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
@@ -3950,7 +3950,7 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
     const int kend = owned_upto(p, pos + min(tb + 16 * RG, m) - 1);
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     const int ntile = (kend + TB_KEYS - 1) / TB_KEYS, S = gridDim.z, z = blockIdx.z;
     const int tile0 = z * ntile / S, tile1 = (z + 1) * ntile / S;
     float o[HD / 8][4];
@@ -3979,16 +3979,16 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
                 kv_rowp<true>(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
                 const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr4 + key * (HD / 2) + ch * 16);
                 const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr4 + key * (HD / 2) + ch * 16);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+                qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
                 if (ch == 0) {
                     const unsigned a = (unsigned)__cvta_generic_to_shared(Ks4 + key * 8);
                     const unsigned b = (unsigned)__cvta_generic_to_shared(Vs4 + key * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s0), "r"(ok ? 16 : 0));
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(b), "l"(s1), "r"(ok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(a, s0, ok ? 16 : 0);
+                    qe::cuda_compat::copy_to_shared<16>(b, s1, ok ? 16 : 0);
                 }
             }
-            asm volatile("cp.async.commit_group;");
+            qe::cuda_compat::copy_commit();
             return;
         }
         for (int c = threadIdx.x; c < TB_KEYS * (HD / 16); c += blockDim.x) {
@@ -3999,8 +3999,8 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr + key * HD + ch * 16);
             const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr + key * HD + ch * 16);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+            qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
         }
         if (threadIdx.x < TB_KEYS) {
             const int r = k0 + threadIdx.x;
@@ -4010,15 +4010,15 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned a = (unsigned)__cvta_generic_to_shared(ksr + threadIdx.x);
             const unsigned b = (unsigned)__cvta_generic_to_shared(vsr + threadIdx.x);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(s0), "r"(ok ? 4 : 0));
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(b), "l"(s1), "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(a, s0, ok ? 4 : 0);
+            qe::cuda_compat::copy_to_shared<4>(b, s1, ok ? 4 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     if (tile0 < tile1) issue(tile0);
     for (int tile = tile0; tile < tile1; tile++) {
         const int k0 = tile * TB_KEYS;
-        asm volatile("cp.async.wait_group 0;");
+        qe::cuda_compat::copy_wait<0>();
         __syncthreads();  // staging complete; every warp is done with the previous fp16 tile
         if constexpr (K4) {
             for (int c = threadIdx.x; c < TB_KEYS * 8; c += blockDim.x) {  // (key, group of 32 dims)
@@ -4796,10 +4796,10 @@ if constexpr (F16) {
 #pragma unroll
                 for (int c = 0; c < 16; c++) {
                     const unsigned sa = (unsigned)__cvta_generic_to_shared(Ks + key * QD_SROW + hf * 128 + c * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(k16 + c * 8), "r"(ok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(sa, k16 + c * 8, ok ? 16 : 0);
                 }
-                asm volatile("cp.async.commit_group;");
-                asm volatile("cp.async.wait_group 0;");
+                qe::cuda_compat::copy_commit();
+                qe::cuda_compat::copy_wait<0>();
             } else if constexpr (GATE == 3) {  // timing: the K bytes loaded, no widening / shared stores
                 uint32_t x = 0;
 #pragma unroll
@@ -4876,10 +4876,10 @@ if constexpr (F16) {
 #pragma unroll
                 for (int c = 0; c < 16; c++) {
                     const unsigned sa = (unsigned)__cvta_generic_to_shared(Vs + key * QD_SROW + hf * 128 + c * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(vrow + c), "r"(vok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(sa, vrow + c, vok ? 16 : 0);
                 }
-                asm volatile("cp.async.commit_group;");
-                asm volatile("cp.async.wait_group 0;");
+                qe::cuda_compat::copy_commit();
+                qe::cuda_compat::copy_wait<0>();
             } else if constexpr (GATE == 3) {
                 uint32_t x = 0;
 #pragma unroll
@@ -5256,8 +5256,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma_bf(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 template <bool W8M, int NT = 4, int NW = 4>
 __global__ void __launch_bounds__(NW * 32) k_rows_gemv(const uint4* __restrict__ wq, const bf16* __restrict__ ws, int K,
@@ -5355,10 +5354,9 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
             const int r = i >> 4, c = i & 15, t = t0 + r;
             const bool ok = t < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&xs[buf][r][c * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8, ok ? 16 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     float acc[NTT][4];
 #pragma unroll
@@ -5375,8 +5373,8 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
 #pragma unroll
             for (int i = 0; i < 8; i++) w[i] = __ldg(wq + ((size_t)T * (K >> 4) + ck * 8 + i) * 32 + lane);
         }
-        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         float c[NTT][4];
 #pragma unroll
@@ -5459,9 +5457,9 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     bool hit = false;
     for (int t = 0; t < m; t++) {
         const float x = lg[t * RROWS + e];
-        const float mx = block_max<512>(x, red);
+        const float mx = block_max<NE>(x, red);
         const float ex = __expf(x - mx);
-        const float den = block_sum<512>(ex, red);
+        const float den = block_sum<NE>(ex, red);
         const float pr = ex / den;
         bool taken = false;
         float tot = 0.f;
@@ -5479,7 +5477,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             __syncthreads();
             if (e == 0) {
                 float V = bv[0]; int I = bi[0];
-                for (int w = 1; w < 16; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
+                for (int w = 1; w < NWE; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
                 wsel[t][k] = V; isel[t][k] = I;
             }
             __syncthreads();
@@ -5492,7 +5490,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
         __syncthreads();
     }
     // local groups per expert (gmap[e * 5 + g] = local index or -1); expert NE = shared (always)
-    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < 5; g++) c += gmap[ex * 5 + g] >= 0; return c; };
+    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < NGRP; g++) c += gmap[ex * NGRP + g] >= 0; return c; };
     cnt[e] = hit ? ngr(e) : 0;
     if (e == 0) cnt[NE] = ngr(NE);
     __syncthreads();
@@ -5506,8 +5504,8 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     __syncthreads();
     auto emit = [&](int ex, bool shared) {
         int j = pre[ex];
-        for (int g = 0; g < 5; g++) {
-            const int li = gmap[ex * 5 + g];
+        for (int g = 0; g < NGRP; g++) {
+            const int li = gmap[ex * NGRP + g];
             if (li < 0) continue;
             const char* b = groups + (size_t)li * GRP_BYTES;
             MoeJob jb;
@@ -5539,7 +5537,7 @@ __device__ __forceinline__ void warp_argmax(float& v, int& i) {
         if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
     }
 }
-// lg: nsplit K-slices of the router logits [nsplit][MAXM][528] (summed here)
+// lg: nsplit K-slices of the router logits [nsplit][MAXM][RROWS] (summed here)
 #ifdef ROUTE_PROF
 __device__ long long g_rprof[16];
 #define RP(k) do { __syncthreads(); if (threadIdx.x == 0) g_rprof[k] = clock64(); } while (0)
@@ -5585,7 +5583,7 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
         // per warp: top-10 by redux.sync max on order-preserving keys; ties -> lowest lane (= lowest index)
         unsigned key = fkey(x);
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, key);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
             const unsigned b = __ballot_sync(0xffffffffu, key == M);
             const int l = __ffs(b) - 1;
             if (lane == l) key = 0u;
@@ -5604,8 +5602,8 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
 #pragma unroll
                 for (int j = 0; j < RL2; j++)
                     if (lk[j] > bk || (lk[j] == bk && li[j] < bi)) { bk = lk[j]; bi = li[j]; }
-                const unsigned M = __reduce_max_sync(0xffffffffu, bk);
-                const int I = (int)__reduce_min_sync(0xffffffffu, bk == M ? (unsigned)bi : 0xffffffffu);
+                const unsigned M = qe::cuda_compat::warp_extreme<true>(bk);
+                const int I = (int)qe::cuda_compat::warp_extreme<false>(bk == M ? (unsigned)bi : 0xffffffffu);
 #pragma unroll
                 for (int j = 0; j < RL2; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
                 const float v = kfloat(M);
@@ -5688,18 +5686,18 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * RROWS + e];
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const unsigned b = __ballot_sync(0xffffffffu, key == M);
         const int l = __ffs(b) - 1;
         if (lane == l) key = 0u;
         if (lane == 0) { ck[warp * TOPK + k] = M; ci2[warp * TOPK + k] = warp * 32 + l; }
     }
     __syncthreads();
-    if (e < 16 * TOPK) {
+    if (e < NWE * TOPK) {
         const unsigned mk = ck[e];
         const int mi = ci2[e];
         int rank = 0;
-        for (int j = 0; j < 16 * TOPK; j++) {
+        for (int j = 0; j < NWE * TOPK; j++) {
             const unsigned kj = ck[j];
             rank += kj > mk || (kj == mk && ci2[j] < mi);
         }
@@ -5726,7 +5724,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     __shared__ int hitm[NE];
     __shared__ float shw[MAXM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NWE];
     hitm[e] = 0;
     if (e < m) {
         float xx = 0.f;
@@ -5759,7 +5757,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < NWE; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -5811,7 +5809,7 @@ __global__ void __launch_bounds__(NE) k_topk_rows(const float* __restrict__ lg, 
     // smem) compared by every thread (ties: lower index) - one barrier per round
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const int l = __ffs(__ballot_sync(0xffffffffu, key == M)) - 1;
         if (lane == 0) { ck[(k & 1) * NWE + warp] = M; ci2[(k & 1) * NWE + warp] = warp * 32 + l; }
         __syncthreads();
@@ -6203,8 +6201,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         float myv = 0.f, top = 0.f;
         int myi = 0;
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, lm);
-            const unsigned I = __reduce_min_sync(0xffffffffu, lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(lm);
+            const unsigned I = qe::cuda_compat::warp_extreme<false>(lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
             if (k == 0) top = kfloat(M);
             if (lane == k) { myv = kfloat(M); myi = (int)I; }
             if (lane == (int)(I & 31)) {
@@ -7485,24 +7483,22 @@ __global__ void __launch_bounds__(256) k_hcu_pf2(const uint4* __restrict__ q, co
             const int r = i / (LOWRANK / 8), c8 = i % (LOWRANK / 8);
             const bool ok = r < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&hsb[buf][r][c8 * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8, ok ? 16 : 0);
         }
         if (tid < 8 * NT * HC) {
             const bool ok = tid / HC < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&rinvb[buf][tid / HC][tid % HC]);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(sa), "l"(rinvg + (size_t)t0 * HC + (ok ? tid : 0)),
-                         "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(sa, rinvg + (size_t)t0 * HC + (ok ? tid : 0), ok ? 4 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     const int step = gridDim.y * 8 * NT;
     if (blockIdx.y * 8 * NT < C) stage(blockIdx.y * 8 * NT, 0);
     int buf = 0;
     for (int t0 = blockIdx.y * 8 * NT; t0 < C; t0 += step, buf ^= 1) {
         const int m = min(8 * NT, C - t0);
-        if (t0 + step < C) { stage(t0 + step, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (t0 + step < C) { stage(t0 + step, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         __half (*hs)[LOWRANK + 8] = hsb[buf];
         float (*rinv)[HC] = rinvb[buf];
@@ -7629,31 +7625,28 @@ __global__ void __launch_bounds__(256, MINB) k_hcu_pf1(const uint4* __restrict__
             const int r = i / (LOWRANK / 8), c8 = i % (LOWRANK / 8);
             const bool ok = r < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&hsb[buf][r][c8 * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8, ok ? 16 : 0);
         }
         if (tid < 8 * NT * HC) {
             const bool ok = tid / HC < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&rinvb[buf][tid / HC][tid % HC]);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(sa), "l"(rinvg + (size_t)t0 * HC + (ok ? tid : 0)),
-                         "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(sa, rinvg + (size_t)t0 * HC + (ok ? tid : 0), ok ? 4 : 0);
         }
         for (int i = tid; i < 8 * NT * HC * 8; i += 256) {  // R: [row][stream][8 pieces of 4 floats]
             const int r = i / (HC * 8), si = (i / 8) % HC, pc = i % 8;
             const bool ok = r < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&rsb[buf][r][si][pc * 4]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(R + (size_t)(t0 + (ok ? r : 0)) * RW + si * H + blockIdx.x * 32 + pc * 4), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, R + (size_t)(t0 + (ok ? r : 0)) * RW + si * H + blockIdx.x * 32 + pc * 4, ok ? 16 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     const int step = gridDim.y * 8 * NT;
     if (blockIdx.y * 8 * NT < C) stage(blockIdx.y * 8 * NT, 0);
     int buf = 0;
     for (int t0 = blockIdx.y * 8 * NT; t0 < C; t0 += step, buf ^= 1) {
         const int m = min(8 * NT, C - t0);
-        if (t0 + step < C) { stage(t0 + step, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (t0 + step < C) { stage(t0 + step, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         __half (*hs)[LOWRANK + 8] = hsb[buf];
         float (*rinv)[HC] = rinvb[buf];
@@ -7759,8 +7752,7 @@ __global__ void __launch_bounds__(256, MINB) k_hcu_pf1(const uint4* __restrict__
 // token tiles' chains). W16: the weight fragments converted to fp16 once (64 registers) instead of per stage.
 // dynamic shared memory: hcu3_smem<NT, NST>(); grid (HCU_TILES / 8, row splits), 256 threads
 __device__ __forceinline__ void hcu3_mma(uint32_t c[2], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-        : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_fp16_packed(c[0], c[1], a[0], a[1], a[2], a[3], b0, b1);
 }
 template <int NT, int NST> __host__ __device__ constexpr int hcu3_smem() {
     return NST * (8 * NT * (LOWRANK + 8) * 2 + 8 * NT * HC * 4 + 8 * NT * HC * 32 * 4) + 2 * 8 * NT * 32 * 2 * 2;
@@ -7814,25 +7806,22 @@ __global__ void __launch_bounds__(256, MINB) k_hcu_pf3(const uint4* __restrict__
                 const int r = i / (LOWRANK / 8), c8 = i % (LOWRANK / 8);
                 const bool ok = r < m;
                 const unsigned sa = (unsigned)__cvta_generic_to_shared(hsb + ((size_t)b * TR + r) * HS + c8 * 8);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                             "l"(hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8), "r"(ok ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(sa, hh + (size_t)(t0 + (ok ? r : 0)) * LOWRANK + c8 * 8, ok ? 16 : 0);
             }
             if (tid < TR * HC) {
                 const bool ok = tid / HC < m;
                 const unsigned sa = (unsigned)__cvta_generic_to_shared(rinvb + (size_t)b * TR * HC + tid);
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(sa), "l"(rinvg + (size_t)t0 * HC + (ok ? tid : 0)),
-                             "r"(ok ? 4 : 0));
+                qe::cuda_compat::copy_to_shared<4>(sa, rinvg + (size_t)t0 * HC + (ok ? tid : 0), ok ? 4 : 0);
             }
             for (int i = tid; i < TR * HC * 8; i += 256) {  // R: [row][stream][8 pieces], piece pc at pc ^ h(row, stream)
                 const int r = i / (HC * 8), sj = (i / 8) % HC, pc = i % 8;
                 const bool ok = r < m;
                 const int ps = pc ^ (((r >> 1) & 3) | ((sj & 1) << 2));
                 const unsigned sa = (unsigned)__cvta_generic_to_shared(rsb + (((size_t)b * TR + r) * HC + sj) * 32 + ps * 4);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                             "l"(R + (size_t)(t0 + (ok ? r : 0)) * RW + sj * H + d0 + pc * 4), "r"(ok ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(sa, R + (size_t)(t0 + (ok ? r : 0)) * RW + sj * H + d0 + pc * 4, ok ? 16 : 0);
             }
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     // the x / xh tile of iteration it (buffer it & 1) to global memory: TR rows x (4 x-pieces + 4 xh runs) of 16 bytes
     const int cb = d0 & ~63, b5 = (d0 >> 5) & 1;
@@ -7859,7 +7848,7 @@ __global__ void __launch_bounds__(256, MINB) k_hcu_pf3(const uint4* __restrict__
     for (int p = 0; p < NST - 1; p++) stage(p, p);
     for (int it = 0; it < niter; it++) {
         const int b = it % NST;
-        asm volatile("cp.async.wait_group %0;" ::"n"(NST - 2));
+        qe::cuda_compat::copy_wait<NST - 2>();
         __syncthreads();  // stage it landed; buffer (it - 1) % NST and the out tile (it - 1) & 1 are complete / free
         flush_out(it - 1);
         stage(it + NST - 1, (it + NST - 1) % NST);
@@ -7943,7 +7932,7 @@ __global__ void __launch_bounds__(256, MINB) k_hcu_pf3(const uint4* __restrict__
             xho[tok * 32 + run * 8 + inner] = to_xh(xv);
         }
     }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();
     flush_out(niter - 1);
 }
@@ -8160,8 +8149,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
             const __half* xrow = x + (size_t)tl[pj.off + t0 + (st_r < m ? st_r : 0)] * H + st_p * 8;
             auto stage = [&](int ch, int b) {
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&xs[b][st_r][st_p * 8]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xrow + (size_t)ch * 64));
-                asm volatile("cp.async.commit_group;");
+                qe::cuda_compat::copy_to_shared<16>(dst, xrow + (size_t)ch * 64);
+                qe::cuda_compat::copy_commit();
             };
             float acc[2][NT][4];
 #pragma unroll
@@ -8177,9 +8166,9 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
                     stage(ch + 1, b ^ 1);
                     wn0 = __ldg(qp0 + (size_t)(ch + 1) * 32);
                     wn1 = __ldg(qp1 + (size_t)(ch + 1) * 32);
-                    asm volatile("cp.async.wait_group 1;");
+                    qe::cuda_compat::copy_wait<1>();
                 } else {
-                    asm volatile("cp.async.wait_group 0;");
+                    qe::cuda_compat::copy_wait<0>();
                 }
                 __syncthreads();
                 const int gi = ch >> 1;

@@ -130,6 +130,7 @@ def run(tier0):
 
     # 2. OpenAI streaming tool call
     t = c.post("/v1/chat/completions", json={"model": name, "stream": True, "tools": TOOLS_OAI, "temperature": 0.7,
+                                              "stream_options": {"include_usage": True, "continuous_usage_stats": True},
                                              "messages": [{"role": "user", "content": "zeige die Dateien"}]}).text
     ev = sse_events(t)
     calls = [d for e in ev for ch in e["choices"] for d in [ch["delta"]] if "tool_calls" in d]

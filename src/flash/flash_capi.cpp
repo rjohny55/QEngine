@@ -20,7 +20,12 @@
 #include <cerrno>
 #include <csignal>
 #include <limits.h>
+#if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
+#else
+extern "C" cudaError_t CUDARTAPI cudaProfilerStart(void);
+extern "C" cudaError_t CUDARTAPI cudaProfilerStop(void);
+#endif
 #include <sys/mman.h>
 #include <malloc.h>
 #include <unistd.h>

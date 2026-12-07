@@ -916,6 +916,10 @@ struct RowSel {
 LoadDrop g_load_drop;  // load-time page cache of the layer files (flash.h)
 
 void* Worker::dalloc_try(size_t bytes) {
+    // Empty device arrays are valid when a memory-constrained load keeps a layer's
+    // groups on the host. cudaMalloc(0) succeeds with nullptr, which dalloc would
+    // otherwise misreport as OOM. Keep a real, tracked allocation for this case.
+    bytes = std::max<size_t>(bytes, 1);
     void* p;
     if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();

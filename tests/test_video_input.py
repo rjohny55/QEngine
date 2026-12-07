@@ -25,12 +25,14 @@ class VideoInputTest(unittest.TestCase):
             calls.append(args)
             if args[0] == 'ffprobe':
                 return SimpleNamespace(stdout=json.dumps({'format': {'duration': '4'}, 'streams': [{}]}).encode())
-            return SimpleNamespace(stdout=b'PNG')
+            for i in range(2):
+                Path(args[-1].replace('%03d', f'{i+1:03d}')).write_bytes(b'PNG')
+            return SimpleNamespace(stdout=b'')
         with patch.object(video.shutil, 'which', return_value='/usr/bin/ffmpeg'), patch.object(video.subprocess, 'run', side_effect=run):
             parts = video.video_parts({'video_url': {'url': 'data:video/mp4;base64,QQ=='}, 'max_frames': 2})
         self.assertEqual(len([p for p in parts if p['type'] == 'image']), 2)
-        self.assertIn('1.000s', parts[1]['text'])
-        self.assertIn('3.000s', parts[3]['text'])
+        self.assertIn('0.000s', parts[1]['text'])
+        self.assertIn('2.000s', parts[3]['text'])
         self.assertIn('no audio', parts[0]['text'])
         for args in calls:
             self.assertIn('file,pipe', args)

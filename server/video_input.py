@@ -66,18 +66,19 @@ def video_parts(part):
                 raise ValueError("video duration must be known and at most 120 seconds")
             out = [{"type": "text", "text": f"[Video: {duration:.3f}s; {count} uniformly sampled frames. "
                     "Only these frames are analysed; no audio or continuous motion analysis.]"}]
-            for i in range(count):
-                stamp = duration * (i + 0.5) / count
-                result = subprocess.run(["ffmpeg", *common, "-nostdin", "-threads", "1", "-ss", str(stamp),
-                                         "-i", str(path), "-map", "0:v:0", "-frames:v", "1", "-vf",
-                                         "scale=640:640:force_original_aspect_ratio=decrease", "-threads", "1",
-                                         "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
-                                        capture_output=True, timeout=15, check=True)
-                if not result.stdout:
-                    raise ValueError("cannot decode a sampled video frame")
-                out.extend([{"type": "text", "text": f"[Video frame at {stamp:.3f}s]"},
+            subprocess.run(["ffmpeg", *common, "-nostdin", "-threads", "1", "-i", str(path),
+                            "-map", "0:v:0", "-vf", f"fps={count / duration}:start_time=0:round=near,"
+                            "scale=640:640:force_original_aspect_ratio=decrease", "-frames:v", str(count),
+                            "-threads", "1", str(Path(folder) / "frame-%03d.png")],
+                           capture_output=True, timeout=30, check=True)
+            frames = sorted(Path(folder).glob("frame-*.png"))
+            if len(frames) != count:
+                raise ValueError("cannot decode the requested video frame sample")
+            for i, frame in enumerate(frames):
+                stamp = duration * i / count
+                out.extend([{"type": "text", "text": f"[Video sample near {stamp:.3f}s]"},
                             {"type": "image", "_src": "data:image/png;base64," +
-                             base64.b64encode(result.stdout).decode("ascii")}])
+                             base64.b64encode(frame.read_bytes()).decode("ascii")}])
             return out
     except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as ex:
         raise ValueError("video could not be decoded within the runtime limits") from ex

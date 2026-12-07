@@ -3941,7 +3941,7 @@ class InputError(ValueError):
     """A request input the server cannot use (unreadable image, unsupported content part): HTTP 400."""
 
 
-UNSUPPORTED_PARTS = {"video_url": "video", "video": "video", "input_video": "video", "input_audio": "audio",
+UNSUPPORTED_PARTS = {"video": "video", "input_video": "video", "input_audio": "audio",
                      "audio_url": "audio", "audio": "audio"}
 # documents / files (e.g. a PDF an agent read): a text note instead of an error, so that a conversation that
 # carries one in its history goes on
@@ -3970,6 +3970,13 @@ def content_parts(parts):
     """Content list -> plain string if it has no images, else [text / image parts]."""
     out = []
     for p in parts or []:
+        if isinstance(p, dict) and p.get("type") == "video_url":
+            from video_input import video_parts
+            try:
+                out.extend(video_parts(p))
+            except ValueError as ex:
+                raise InputError(str(ex)) from ex
+            continue
         if isinstance(p, dict) and p.get("type") in UNSUPPORTED_PARTS:
             raise InputError(f"{UNSUPPORTED_PARTS[p['type']]} input is not supported (content part type {p['type']!r}); "
                              "only text and images")
@@ -4155,6 +4162,9 @@ def anthropic_to_messages(body):
                     msgs.append({"role": "tool", "content": res, "tool_call_id": b.get("tool_use_id")})
                 elif b.get("type") == "text":
                     texts.append({"type": "text", "text": b.get("text", "")})
+                elif b.get("type") == "video_url":
+                    sampled = content_parts([b])
+                    texts.extend(sampled)
                 elif image_part(b):
                     texts.append(image_part(b))
                 elif b.get("type") in OMITTED_PARTS:
@@ -4230,7 +4240,7 @@ def build_app(gen: Generator, args):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            "input_modalities": ["text", "image", "video"] if gen.vision is not None and shutil.which("ffmpeg") and shutil.which("ffprobe") else (["text", "image"] if gen.vision is not None else ["text"]),
                                             **limits()}]}
 
     @app.get("/props")
@@ -4238,7 +4248,8 @@ def build_app(gen: Generator, args):
         lim = limits()
         return {"model_alias": model_name, "total_slots": lim["max_num_seqs"],
                 "default_generation_settings": {"n_ctx": lim["max_model_len"]},
-                "modalities": {"vision": gen.vision is not None},
+                "modalities": {"vision": gen.vision is not None, "video": gen.vision is not None and bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+                               "video_mode": "sampled_frames", "audio": False},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off
 
     # ---------------- OpenAI chat completions ----------------

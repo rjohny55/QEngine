@@ -132,7 +132,7 @@ void qe_gemv_workspace_init() { gemv_workspace_init(); }
 void qe_occ(int threads) { gemv_occupancy_report(threads); }
 // dn_in + ab-projection co-scheduling microbench: mode 0 dn_in only, 1 ab only,
 // 2 engine pattern (fork: ab on st2 beside dn_in on st1, join), 3 ab then dn_in on st1, 4 dn_in then ab on st1
-extern int g_w4hw3_mode;
+extern "C++" int g_w4hw3_mode;  // (defined in gemv.cu with C++ linkage: MSVC mangles variable names, GCC does not)
 void qe_set_w4hw3_mode(int v) { g_w4hw3_mode = v; }
 
 void qe_set_carveout(int pct, int which) { gemv_set_carveout(pct, which); }
@@ -176,6 +176,7 @@ void qe_gemv_w16(const void* wp, int n, int k, const bf16* x, float* y, int m) {
 
 #include "engine.h"
 #include "drv_gate.h"
+#include "gpu_diag.h"
 
 // [q27-perf] a decode / prefill / park / unpark / release call is one driver-gate Step from entry to return (drv_gate.h;
 // its GpuPool::run Steps nest for free): a job returns once its launches are queued, so the cards' work of a step
@@ -199,6 +200,7 @@ void qe_rope_table(double factor, double theta, int rot_dim, int native_ctx, flo
 
 // devices: comma separated CUDA ordinals, e.g. "0,1,2"; split: optional weights "1,1,1"
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     std::vector<int> devs;
     std::vector<double> w;
     std::stringstream ss(devices);
@@ -261,6 +263,8 @@ void qe_mem_pressure(void* e) { ((Engine*)e)->mem_guard(false); }
 void qe_set_lookahead(void* e, int on) { ((Engine*)e)->set_lookahead(on != 0); }
 int qe_last_slot(void* e) { return ((Engine*)e)->last_slot(); }
 int qe_num_slots(void* e) { return ((Engine*)e)->num_slots(); }
+// [dyn-slots-r5] dynamic slots (server/engine.py pool_info, /props slots_active): the Qwen4 / Flash-Next counter layout
+int qe_slot_counters(void* e, long long* out, int n) { return ((Engine*)e)->slot_counters(out, n); }
 int qe_slot_capacity(void* e, int i) { return ((Engine*)e)->slot_capacity(i); }
 int qe_max_context(void* e) { return ((Engine*)e)->max_context(); }
 long long qe_pool_tokens(void* e) { return (long long)((Engine*)e)->pool_tokens(); }

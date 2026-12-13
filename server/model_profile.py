@@ -239,7 +239,7 @@ class Profile:
                                                 or tj.get("decoder") != FLASH_DECODER):
             tj["pre_tokenizer"] = FLASH_PRETOKENIZER
             tj["decoder"] = FLASH_DECODER
-            notes.append("pre-tokenizer patched to Qwen3.8-Flash-Next")
+            notes.append("pre-tokenizer patched")
         if not notes:
             return text, path
         return json.dumps(tj, ensure_ascii=False), path + " (" + ", ".join(notes) + ")"
@@ -384,7 +384,7 @@ FLAGS = {
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)
     # (server/run.sh always passes --devices 0..n-1 of the visible cards: only another order or subset counts; GLM takes
-    # the first 3 of more, unless GLM_NGPU is set)
+    # the first 4 of more, unless GLM_NGPU is set)
     # (feature_matrix_review L2: DSV4, the only engine without the flag, always runs on the first 3 visible cards, so a
     # leading subset or a longer list is ignored too)
     "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards; choose them with CUDA_VISIBLE_DEVICES",
@@ -426,11 +426,12 @@ FLAGS = {
 # environment variables of an engine's own namespace: set for another model, they have no effect
 ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS), ("DSV4_", DSV4), ("INK_", INK))
 # read by the server itself or by more than one engine (never warned by the prefix rule)
-ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY"})
+# (FLASH_FATAL_BT: the fatal-signal handler of src/gpu_diag.h, installed by every engine's C API since issue #83)
+ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
 
 _SEATS = ("seats: Qwen3.8-27B QE_MAX_SEQS, Flash-Next FLASH_MAX_SEQS, gpt-oss GPTOSS_SLOTS, GLM GLM_CONVS, DSV4 --max-active, "
           "Inkling INK_SLOTS")
-_KVF = "K/V format: Qwen3.8-27B QE_KV_BITS / QE_KV_FP8, Flash-Next FLASH_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
+_KVF = "K/V format: Qwen3.8-27B QE_KV_BITS / QE_KV_FP8, Flash-Next and Qwen4-35B-A3B FLASH_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
 _ARCH = ("host-RAM archive: Qwen3.8-27B / gpt-oss / Inkling QE_KV_ARCHIVE_GB, Flash-Next FLASH_KV_ARCHIVE_GB, GLM GLM_ARC_GB "
          "(else QE_KV_ARCHIVE_GB), DSV4 --archive-gib")
 ENV = {

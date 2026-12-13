@@ -8,10 +8,21 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 - **Anthropic**: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 - `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`.
 
+With `--vision 1`, `/health` also reports the image encoder: `{"status": "ok", "vision": "ok"}`, or
+`{"status": "degraded", "vision": "broken", "error": ...}` (still HTTP 200, because text is still served) when the encoder
+failed on the GPU and did not recover. Image requests then get HTTP 503 (`server_error`) instead of 400. The live
+statistics (`/api/stats` on the metrics port) carry a `vision` block: encodes, CUDA errors, recoveries, refused image
+requests and the current state. With `--replicas N`, the router sends image requests only to replicas whose encoder works
+(when none does, it routes them as usual). Its `/health` then says `degraded` with `vision_down` (the replica numbers), and
+`/replicas` lists `vision_ok`.
+
 `/v1/models` and `/props` report what a client needs to size its requests: `max_model_len` (prompt + reply tokens of
 one conversation), `max_num_seqs` (conversations served at once), `max_prompt_tokens`, `max_output_tokens` (`null`:
 no cap beyond the context), `kv_pool_tokens` and `kv_cache` (`vram` / `ram`); `/v1/models` adds `input_modalities`,
-`/props` adds `modalities.vision`, `total_slots` and `default_generation_settings.n_ctx`.
+`/props` adds `modalities.vision`, `total_slots` and `default_generation_settings.n_ctx`. With dynamic slots (Qwen4-35B-A3B,
+Flash-Next, since 2.1) `max_num_seqs` and `total_slots` are the max, and `/props` also reports `slots_active` (slots
+whose memory is claimed now: holding a conversation or ready for one, not the conversations generating) and
+`slots_peak` (its highest value since the start).
 
 **Too-long prompts** get HTTP 400 before any streaming starts. The Anthropic path says
 `prompt is too long: N tokens > M maximum` (Claude Code compacts the conversation on it). The OpenAI path uses
@@ -26,15 +37,22 @@ system messages). `--template` replaces it. A reply starts as reasoning only if 
 `<think>`: with a custom template that does not, a model reasoning without writing the tag shows that text in `content`,
 followed by a literal `</think>`. Since 1.3.6 a `<tool_call>` that does not parse as a call (prose inside the tag,
 broken markup), or a call that `tool_choice` filters out, reaches the client as plain text in `content`, streamed or
-not, on both APIs, instead of an empty reply.
+not, on both APIs, instead of an empty reply. Since 2.1.0 a non-string argument the model writes as a Python literal
+(`True` / `False`, `None`, `[True, False]`, `{'a': 1}`) is returned as the type the parameter's schema declares (boolean,
+null, array, object); JSON values parse as before, and parameters declared `string` are never converted. Since 2.2.0 a
+parameter tag the model writes without its closing `>` (`<parameter=usd` followed by a newline) is read as
+`<parameter=usd>` when `usd` is a parameter the tool declares (with no declared parameters: a plain identifier), and
+the log shows `TOOL_PARAM_REPAIRED`; well-formed calls parse as before.
 
 **`tool_choice`** on both APIs: `auto` (default), `none` (Anthropic `{"type": "none"}`: the tools stay in the prompt, the
 tool-call token is masked, so the model answers in text), `required` (Anthropic `any`) and a named function (OpenAI
 `{"type": "function", "function": {"name": ...}}`, Anthropic `{"type": "tool", "name": ...}`): the answer starts with
 that call after any thinking. Enforced in the engine: `none` bans the tool-call token in the normal decode path, so
 such a reply keeps its batching and speculative drafts and runs as fast as `auto` (with `logprobs` it is masked on the
-constrained path instead). A forced call runs through its thinking and the call header on the same masks as structured
-output (on Flash-Next such a reply steps outside the batch until then). Calls to other tools than a named one are
+constrained path instead). A forced call on Qwen4 and Flash-Next thinks under the same token ban (the tool-call token,
+the end tokens), so its thinking also keeps batching and drafts, and the call header is then written as forced tokens
+inside the batched step; only where several tool names share a start does the name take a few masked steps. With
+`logprobs` (and on the 27B) the thinking and the header run on the same masks as structured output. Calls to other tools than a named one are
 dropped. Client stop sequences do not cut a forced reply before its call is complete; they
 apply after it. Under `none` a call the model writes out as plain text is text and arrives in `content`. An
 unknown name, or a forcing choice without tools or together with `response_format`, is a 400.
@@ -60,8 +78,14 @@ tool calls has not been measured here.
 are the target model's own next-token distribution: raw logits through log-softmax over the full vocabulary, before
 temperature, top-p, top-k, min-p and penalties, never a draft head's. Steering, when used, is included. `content` covers
 only the tokens of `content`, not reasoning or tool-call tokens; with `logprobs` the non-streamed `content` is not stripped,
-so the entries join to it. Such a request decodes one token per step without draft speedup, about 3x slower, and while it
-runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
+so the entries join to it. On Qwen4 and Flash-Next (`tp`) such a request decodes inside the batched step with the other
+conversations, with its speculative drafts, at the speed of a normal reply, and the others keep theirs; the GPU reduces
+each of its rows to the top 64 tokens per card and the log-sum-exp over the vocabulary (the same numbers as a log-softmax
+over the full row). On Qwen4 the tokens its INT4-screen head rescores (the screen's best candidates, among them the
+greedy pick) carry their exact BF16 logits, as on the 27B, so a greedy reply's top entry is the emitted token. Like a greedy reply's text the values follow the batched step's kernels, so they can change in
+the low digits with the other conversations in the batch (`FLASH_LP_BATCH=0`: the old path). With structured output or a
+`tool_choice` constraint, in `pp`, and on the 27B, such a request decodes one token per step without draft speedup,
+about 3x slower, and while it runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
 rounding, so use `tp` for KL-grade measurements. On the 27B the top 64 values of each row are exact BF16 logits; the
 normaliser also sums the INT4 screen's values for the rest of the vocabulary (log-prob error about 0.01 at most).
 Prompt logprobs and `/v1/completions` are not available.
@@ -127,8 +151,10 @@ itself). Before 1.3.6 the end token was never counted.
 
 **Cost of the forced tokens.** They are verified like drafts, up to 4 per step on Flash-Next and up to 8 on the 27B,
 together with MTP and lookup drafts. On the 27B a constrained request stays in the batched step with the others. On
-Flash-Next a constrained step (a forced close, and structured output in general) runs as a step of its own, so with
-several conversations decoding at once it adds steps the others wait for. A request without a budget that never
+Qwen4 and Flash-Next the forced close is a sequence of forced tokens in the batched step, and a structured-output reply
+also decodes inside the batched step (its masks apply to its own rows); while such a reply decodes, the batch is not
+queued ahead of the server, so the other conversations run a few percent slower than without it (`logprobs` replies
+with structured output still step alone). A request without a budget that never
 reaches the tail decodes exactly as before.
 
 ### Empty replies are sampled again
@@ -142,6 +168,37 @@ cached, so a retry costs only its decode. Never retried: streams (the bytes are 
 counts every try; `finish_reason` is the last try's. A tool call that does not parse is retried the same way; when
 the last try still does not parse, its text is returned as `content` (streams: at once), so the client never gets an
 empty turn from it.
+
+### Per-request timings
+
+Every response carries a llama.cpp-style `timings` object next to `usage` (2.2; before that only DeepSeek-V4.1-Flash
+had it), for every model, on both APIs:
+
+- OpenAI `/v1/chat/completions`: a top-level `timings` field; when streaming, in the final chunk that carries `usage`
+  (empty `choices`, just before `[DONE]`).
+- Anthropic `/v1/messages`: a top-level `timings` field of the message; when streaming, in the `message_delta` event
+  next to its `usage`. The official SDKs ignore fields they do not know.
+
+```json
+"timings": {"cache_n": 0, "prompt_n": 1056, "prompt_ms": 106.35, "prompt_per_token_ms": 0.101,
+            "prompt_per_second": 9929.51, "predicted_n": 162, "predicted_ms": 525.769,
+            "predicted_per_token_ms": 3.245, "predicted_per_second": 308.12, "ttft_s": 0.112, "tok_s": 308.12,
+            "draft_n": 187, "draft_n_accepted": 87}
+```
+
+| field | meaning |
+|---|---|
+| `cache_n` | prompt tokens reused from the cache (not computed again) |
+| `prompt_n`, `prompt_ms`, `prompt_per_second` | prompt tokens actually computed, their wall time, and the rate (prompt chunks interleaved with other requests' decode included) |
+| `predicted_n`, `predicted_ms`, `predicted_per_second` | generated tokens (thinking included), decode wall time, and the rate |
+| `ttft_s` | queue wait + prefill, in seconds (the server side of time to first token) |
+| `tok_s` | the same as `predicted_per_second` (kept for older DeepSeek-V4.1-Flash clients) |
+| `draft_n`, `draft_n_accepted` | speculative drafts proposed and accepted in this request (MTP, DFlash and n-gram lookup together) |
+
+The numbers are the ones the server already logs per request (the `[chat]` / `[messages]` line and the `[stats]`
+lines); nothing extra is measured. `draft_n` / `draft_n_accepted` appear only when the engine reports draft counters
+(27B, Flash-Next, Qwen4, Inkling) and the request drafted something; GLM, gpt-oss and DeepSeek-V4.1-Flash leave them
+out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in the log has it.
 
 ### Images
 
@@ -198,11 +255,37 @@ On Flash-Next every slot release, archive drop and restore from the archive prin
 seconds idle, where it went and why), and `/api/stats` (`engine.conversations`, also in `qetop`) lists the known
 conversations least recently used first, in a slot or in the archive, so the next one to leave is the first.
 
+**Dynamic slots** (Qwen4-35B-A3B and Flash-Next, since 2.1; not in the pipeline modes `FLASH_PAR=pp` / `pptp`).
+`FLASH_MAX_SEQS` is the most conversations held in VRAM at once; the engine starts with one active slot. A slot that
+holds no conversation lends its recurrent-state memory to the expert cache. A new conversation takes a fresh slot
+while the expert cache has memory to spare, while every resident conversation is busy (generating, prefilling,
+paused or parked), or while an idle one is likely to come back soon: it had two or more requests or holds 4,096
+tokens or more, and has been idle less than 10 s (`FLASH_DYN_WARM_S`, `FLASH_DYN_WARM_TOKENS`), which keeps agents in
+VRAM through their tool calls. Otherwise it takes the slot of the least recently used idle conversation, which moves
+to the host-RAM archive; that copy is usually made in idle time beforehand, so the new request does not wait for it.
+A conversation gives up its slot only when its copy fits in the archive without pushing anything else out and the
+archive keeps room after it; with the archive off or nearly full, or a copy larger than 256 MB per card
+(`FLASH_DYN_WRITE_MB`), the new conversation takes a fresh slot instead. Idle conversations also give their slot's
+memory back after 10 s while the expert cache is short and another conversation decodes (`FLASH_EC_RECLAIM_SS_S`).
+At the max with nothing idle, requests wait in the queue. Each grow and each reuse prints one log line with the
+reason; `/props` shows `slots_active` and `slots_peak`, `/api/stats` the counters (`engine.slots_dynamic`). On one
+small card in small-VRAM mode on Linux the slots beyond the first are only reserved at start and get their memory,
+from the expert cache, the first time they are used, so the context fit counts one slot (one 8 GB card: 57,344
+tokens instead of 40,960; `FLASH_SLOT_LAZY`). `FLASH_DYN_SLOTS=0` restores 2.0's order (a never-used slot first).
+All switches: [Advanced settings](advanced.md#qwen38-flash-next).
+
 **Speculative decoding.** MTP drafts plus lookup drafts (when recent tokens repeat an earlier part of the
 conversation, as in file edits); on the 27B the [DFlash2 block drafter](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits)
 for a conversation that decodes alone. Greedy and sampled outputs keep the model's distribution.
 
-**Loops.** A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
+**Loops.** Inside the thinking, a cycle of 2 or 3 tokens repeated 4 times in a row, or one token repeated 8 times in a
+row, where every token holds a letter and the cycle holds at least 2 letters (any script, e.g. one word written again
+and again) gets the forced close of the thinking (a wrap-up sentence of its own and `</think>`, as at a
+[thinking budget](#thinking-budget-and-the-answer-tail)), and the model goes on to its answer or tool call. A run whose
+text also stands in the request's prompt (a hash, a masked key or a sequence the model quotes) is not counted while the
+prompt holds as many copies. Brackets, operators, digits, rules such as `----` and one-letter repeats such as `%s%s%s%s`
+never count, the answer and tool calls are never checked, and `forced close (loop, ...)` shows in the request's log line
+(with a `[think] loop guard` line; `/api/stats` counts them as `thinking.forced_loop`; `QE_THINK_LOOP_GUARD=0` turns it off). A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
 agent keeps repeating earlier turns, whether one call or a short cycle of a few calls (same tool, exactly the same
 arguments apart from the `description` of a shell call), each getting exactly the same result as before, for 3 turns
 (`--loop-guard-turns`; calls that differ only in an id, such as a batch of deletes, and polls whose output changes are
@@ -270,6 +353,16 @@ without such strings in their content are tokenized exactly as before.
 - The whole output (engine messages and tracebacks too) is appended to `~/.cache/qengine/logs/<served-name>.log` with
   timestamps, survives crashes and restarts, and ends with the exit status and the kernel's lines about it (OOM kill,
   GPU Xid). Rotated at 64 MB (`--log-mb`); `--log-file` moves it, `--log-file ''` turns it off.
+- Every model (since 2.2) prints `[server] ready: model <name>, context N, max seats S, kv vram|ram, listening on
+  host:port` once the HTTP port is listening and requests are served: the served model name, the context per
+  conversation, the most conversations at once (`max_num_seqs` in `/v1/models`), where the KV cache lives and the
+  address. With `--replicas N` the router prints it once every replica serves (seats summed). Scripts and supervisors
+  can wait for the `[server] ready:` prefix instead of polling `/health`. Before this line a start is still loading;
+  long loads (large models, a slow disk or a busy host) can sit on their last start-up line for a while.
+- Qwen4-35B-A3B and Flash-Next also end their engine start-up with `[qflash Ns] ready, context N, max seats S, kv vram` (or
+  `kv ram` with `FLASH_KV=ram`): the context per conversation, the most conversations at once (the dynamic-slot max,
+  the same as `max_num_seqs` in `/v1/models`) and where the KV cache lives. Before 2.1 the line ended after the
+  context.
 - After every request: one line in vLLM's `SpecDecoding metrics` format and llama.cpp's `prompt eval time` /
   `eval time` format (`QE_STATS_LOG=0` turns them off).
 - `WARNING empty reply`: a generated turn with no text and no tool call, with the slot, conversation, finish reason,
@@ -278,7 +371,8 @@ without such strings in their content are tokenized exactly as before.
 - `history: conversation N: the client's history has N assistant turn(s) with reasoning only; left out of the prompt`
   (Flash-Next): once per conversation and again only when the count grows. Such turns make the model end later turns
   empty, so they are left out (`--drop-empty-turns 0` keeps them). This is not an error.
-- `/api/stats` counts thinking budgets, forced closes, empty replies and retries, history drops, and shows the parallel
+- `/api/stats` counts thinking budgets, forced closes (`thinking.forced_budget`, `forced_max_tokens`, `forced_loop`),
+  cross-turn loop guards (`loop_guard`), empty replies and retries, history drops, and shows the parallel
   mode and the CUDA-graph memory per card.
 
 **Monitoring.** Live dashboard and Prometheus metrics on `http://127.0.0.1:9393/` (`--metrics-port`), terminal

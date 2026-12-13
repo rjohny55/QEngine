@@ -109,6 +109,10 @@ def run(tier0):
                              else "vram"), m
     p = c.get("/props").json()
     assert p["total_slots"] == 1 and p["default_generation_settings"]["n_ctx"] == mt and p["max_num_seqs"] == 1, p
+    # [ready-line] the uniform line every server path prints once it listens (issue #99): the same numbers as /v1/models
+    rl = app.ready_line_of(gen, args)
+    assert rl == (f"[server] ready: model {name}, context {mt}, max seats 1, kv {m['kv_cache']}, "
+                  f"listening on {args.host}:{args.port}"), rl
 
     def prompts():
         out = []
@@ -669,7 +673,26 @@ def check_window_pool():
     print("  context larger than the KV pool: served the pool, one start-up line, 400 past it, starts anyway")
 
 
+def check_ngram_file():
+    """[pr56-ngram-q6] the replica router shares the n-gram file the engine pins (src/flash/ngram_fmt.h ngram_fmt_env)."""
+    import tempfile
+    import replica
+    with tempfile.TemporaryDirectory() as d:
+        nf = replica.ngram_file
+        assert nf(d) is None and nf(d, "q6") is None
+        for n in ("ngram_q6.safetensors", "ngram_q6.safetensors.partial", "ngram_q5.safetensors.partial"):
+            open(os.path.join(d, n), "wb").close()
+        assert nf(d) == os.path.join(d, "ngram_q6.safetensors")      # only a low-bit copy: it (a .partial never)
+        assert nf(d, "q5") is None and nf(d, "int8") is None and nf(d, "bf16") is None and nf(d, "x") is None
+        open(os.path.join(d, "ngram_int8.safetensors"), "wb").close()
+        assert nf(d) == os.path.join(d, "ngram_int8.safetensors")    # unset: INT8 first
+        assert nf(d, "") == os.path.join(d, "ngram_int8.safetensors")
+        assert nf(d, "q6") == os.path.join(d, "ngram_q6.safetensors")
+    print("  replica n-gram share: the engine's table pick (int8 > q6 > q5 > q4g32, FLASH_NGRAM forces one)")
+
+
 def main():
+    check_ngram_file()
     check_window_pool()
     check_disk_cache_flag()
     check_effort_none()

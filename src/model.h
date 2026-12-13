@@ -1,5 +1,7 @@
 #pragma once
+#include <functional>
 #include "env.h"
+#include "vmm_lazy.h"
 #include <set>
 #include <deque>
 #include <condition_variable>
@@ -168,12 +170,20 @@ public:
     void kv4_stage_alloc(int cap);
     size_t slot_fixed_bytes() const;
     size_t free_bytes() const;
-    void add_slot();  // a sequence slot without KV (see set_region)
+    // a sequence slot without KV (see set_region). [dyn-slots-r5] lazy: its state buffers are a reserved VMM range (fixed
+    // addresses: graphs stay valid), mapped and initialised by slot_map on its first use, given back by slot_unmap
+    void add_slot(bool lazy = false);
+    bool slot_map(int i);                     // false: out of memory (nothing stays mapped)
+    void slot_unmap(int i);                   // (the caller makes sure nothing runs on the slot)
+    bool slot_backed(int i) const { return i >= 0 && i < (int)slot_back_.size() && slot_back_[i]; }
+    bool slot_releasable(int i) const { return i >= 0 && i < (int)slot_vr_.size() && !slot_vr_[i].empty(); }  // (lazy range)
+    size_t slot_lazy_bytes() const { return slot_lazy_b_; }   // a lazy slot's mapped bytes on this card (0: none lazy)
+    size_t pool_chunk() const { return pool_vr_.chunk; }
     // KV pool: one allocation per GPU; slot regions at token offsets (same on every GPU)
     void alloc_pool(size_t tokens);
     // the KV pool in VMM chunks (VRAM taken by other processes while serving, Engine::vram_tick): the chunks past a
     // token ceiling are released and mapped again later; QE_VRAM_ADAPT=0: one plain allocation
-    bool pool_vmm() const { return !pool_ch_.empty(); }
+    bool pool_vmm() const { return !pool_vr_.empty(); }
     void drop_graphs();  // (rebuilt on demand)
     int drop_graphs_count() {  // the graphs dropped (0: none were cached)
         const int n = (int)(graphs_.m.size() + spec_graphs_.m.size() + batch_graphs_.m.size());
@@ -183,8 +193,7 @@ public:
     size_t pool_release_above(size_t bytes);  // chunks wholly at / past `bytes` released; bytes freed
     bool pool_map_upto(size_t bytes);         // chunks up to `bytes` mapped again; false: out of memory (partial)
     size_t free_mem() const;
-    std::vector<unsigned long long> pool_ch_;  // per chunk: the handle, 0 = released
-    size_t pool_chunk_ = 0;
+    qe_vmm::Range pool_vr_;  // [dyn-slots-r3] the pool's chunks (src/vmm_lazy.h): reserved VA, chunks mapped / released
     void reserve_graphs(size_t bytes);  // VRAM kept for graphs (instantiate gives it up in pieces)
     void set_region(int slot, size_t off, int cap);
     // rows [0, rows) (keys [split, split + rows)) of a region move from (off0, cap0) to (off1, cap1)
@@ -437,10 +446,15 @@ public:
     // DFlash2 block drafter (dflash.cpp): weights replicated on every card, residual taps of the
     // verification / prefill rows, context rings (one per sequence slot that runs block steps, chosen by the Engine)
     // read through a device descriptor (graphs stay valid when a slot's ring changes)
-    bool dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head, int cb_rows);
-    static size_t dfl_weight_bytes(const SafeTensors& st, int ngpu);  // VRAM of the drafter per card (estimate before loading)
-    // "" when the file holds every tensor dfl_load reads with the expected dtype / shape, else the first problem
-    static std::string dfl_schema(const SafeTensors& st, int vocab);
+    bool dfl_load(const SafeTensors& st, const DflCfg& cfg, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head, int cb_rows);
+    // VRAM of the drafter per card (estimate before loading); *load_tmp: the extra peak while a BF16 file is quantized
+    static size_t dfl_weight_bytes(const SafeTensors& st, const DflCfg& cfg, int ngpu, size_t* load_tmp = nullptr);
+    // "" when the file holds every tensor dfl_load reads with the expected dtype / shape, else the first problem;
+    // a projection is either W4A16 (weight_packed + weight_scale) or BF16 (weight, quantized at load: RTN, as load_mtp)
+    static std::string dfl_schema(const SafeTensors& st, const DflCfg& cfg, int vocab);
+    // [dfl-cfg] the drafter's config.json (path; absent: the 27B defaults) -> cfg; "" or why the drafter cannot run on
+    // this target (shapes the kernels are not built for, tap layers outside the target); *used = a config was read
+    static std::string dfl_config(const std::string& path, int target_layers, int target_hidden, int vocab, DflCfg* cfg, bool* used);
     void dfl_unload();  // frees everything dfl_load allocated (another card's load failed)
     size_t dfl_ring_bytes() const;                          // per ring
     bool dfl_on() const { return dfl_ != nullptr; }
@@ -679,6 +693,12 @@ private:
     void xchg_fill(AttnShape& a);  // exchange pointers / sequence of the next layer
     void move_bytes(char* dst, const char* src, size_t len);
     int cur_slot_ = -1;
+    // [dyn-slots-r5] lazy slot state: per slot its reserved range (empty: allocated at add_slot), backed or not
+    std::vector<qe_vmm::Range> slot_vr_;
+    std::vector<char> slot_back_;
+    size_t slot_lazy_b_ = 0;
+    void slot_carve(SeqSlot& sl, const std::function<void*(size_t)>& A);   // the slot's buffers (pointers only)
+    void slot_init(int i);                                                  // their contents (memsets, defaults, reset)
     Comm comm_;
     int dpath_[2] = {0, 0};  // decode path of single-sequence / batched steps
     bool in_batch_ = false;  // inside run_spec_batch (its inner calls keep the batched path)
@@ -761,7 +781,7 @@ private:
     struct Dfl;
     Dfl* dfl_ = nullptr;
     void dfl_tap_layer(int i, int m, int r0);
-    static bool dfl_is_tap(int i) { return i == 5 || i == 19 || i == 33 || i == 47 || i == 61; }
+    bool dfl_is_tap(int i) const;  // layer i is one of the loaded drafter's tap layers (dflash.cpp)
     bool dfl_tapped_ = false;
     // INT4 matmul of a decode input: the fp16-accumulate kernel on the XH copy (packed here when xh is
     // null) when enabled and m fits, else the bf16/fp32 path

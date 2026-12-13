@@ -3,6 +3,9 @@
 #include <mutex>
 #include "../env.h"
 #include "ngram_ahead.h"
+#include "../disk_tier.h"  // [disk-tier-r3]
+#include "../drv_gate.h"   // [disk-tier-r23fix] qe_drv::Step around forwards
+#include "../host_mem.h"
 #include <sys/mman.h>
 #include <cuda_profiler_api.h>
 // flash_run: load Qwen3.8-Flash-Next (qengine INT4 checkpoint) on 2 to 4 GPUs (TP; 4: opt-in), run a prompt and greedy decode.
@@ -234,7 +237,7 @@ int main(int argc, char** argv) {
         DIR* d = opendir(model.c_str());
         for (dirent* e; (e = readdir(d));) {
             std::string n = e->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) st.open(model + "/" + n);
+            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) st.open_scanned(model + "/" + n, "flash_run: ");
         }
         closedir(d);
     }
@@ -244,6 +247,68 @@ int main(int argc, char** argv) {
 #ifdef QE_Q35
     flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
 #endif
+    {  // [small-vram] the decision of qe_create (flash_pp::small_vram_pick, review L6); flash_run keeps --ctx as given
+#ifdef QE_Q35
+        const bool q4 = true;
+#else
+        const bool q4 = false;
+#endif
+        g_small_card() = false;
+        g_small_dfl() = false;
+        g_slots_pick() = 0;
+        test_vram_log("", stdout);  // ([q4-two-small-r2fix] review L6: every card's size, ignored entries named)
+        // ([q4-two-small-r1] two cards: the smaller card's size and free memory decide; plain TP2 only. [q4-two-small-r1fix]
+        // (review N3) the Flash-Next build skips the per-card reads: the mode is Qwen4-only)
+        std::vector<double> tots, frs;
+        if (q4)
+            for (size_t i = 0; i < devs.size(); i++) {
+                cudaDeviceProp pr{};
+                size_t fd = 0, td = 0;
+                int cur = 0;
+                const bool okp = cudaGetDeviceProperties(&pr, devs[i]) == cudaSuccess;
+                if (cudaGetDevice(&cur) == cudaSuccess && cudaSetDevice(devs[i]) == cudaSuccess && cudaMemGetInfo(&fd, &td) == cudaSuccess) (void)cudaSetDevice(cur);
+                (void)cudaGetLastError();
+                tots.push_back(vram_total_for_mode(okp ? (double)pr.totalGlobalMem : 0.0, (int)i));
+                frs.push_back((double)fd);
+            }
+        const int ism = tots.empty() ? 0 : flash_pp::smaller_card(tots);
+        const double tot = tots.empty() ? 0.0 : tots[ism];
+        const double f = frs.empty() ? 0.0 : *std::min_element(frs.begin(), frs.end());
+        const bool plain_tp = pps.par == flash_pp::Par::TP && cpmode == 0;
+        const flash_pp::SmallPick sp = flash_pp::small_vram_pick(q4, env_int("FLASH_SMALL_VRAM", 1) != 0, (int)devs.size(), kv_ram_mode(), tot,
+                                                                 f, ctx, env_set("FLASH_MAX_SEQS") ? env_int("FLASH_MAX_SEQS", 16) : 0, plain_tp);
+        if (sp.on) {
+            g_small_card() = true;
+            g_small_dfl() = sp.dflash;
+            g_slots_pick() = sp.slots;
+            std::string who;  // ([q4-two-small-r1fix] review L5: every card)
+            for (size_t i = 0; i < devs.size(); i++) {
+                char b[96];
+                snprintf(b, sizeof b, "%sGPU%d %.1f GiB (%.1f GiB free)", i ? ", " : "", devs[i], tots[i] / 1073741824.0, frs[i] / 1073741824.0);
+                who += b;
+            }
+            const int S = std::clamp(max_seqs_env(), 1, kMaxSlots);
+            // ((review N4) the drafter: the pair's default or FLASH_DFLASH)
+            const bool dfl = env_int("FLASH_DFLASH", dfl_default()) != 0;
+            printf("small-VRAM mode: %s%s, %d sequence slots, %s, expert cache decay %g / %d copies\n", devs.size() == 2 ? "TP2, " : "",
+                   who.c_str(), S, dfl ? (env_set("FLASH_DFLASH") ? "DFlash2 (FLASH_DFLASH=1)" : "DFlash2 (the pair's default)")
+                                       : (env_set("FLASH_DFLASH") ? "MTP drafts (FLASH_DFLASH=0)" : "MTP drafts (default)"),
+                   env_double("FLASH_EC_DECAY", 0.99), env_int("FLASH_EC_COPIES", 64));
+            // [q4-two-small-r1fix] (review M2) the mixed pair's expert split, as qe_create (--w sets it; FLASH_SMALL_SPLIT=0: even)
+            if (devs.size() == 2 && w_s.empty() && env_int("FLASH_SMALL_SPLIT", 1) != 0) {
+                const double fixed = flash_pp::small_need(S, std::min<long long>(ctx, 32768), 0, 2);
+                const std::vector<double> w = flash_pp::small_split(tots, frs, fixed);
+                if (!w.empty()) {
+                    wts = w;
+                    printf("small-VRAM mode, mixed pair: expert groups %.0f %% on GPU%d / %.0f %% on GPU%d (room %.1f / %.1f GB; FLASH_SMALL_SPLIT=0: even)\n",
+                           w[0] * 100, devs[0], w[1] * 100, devs[1],
+                           std::max(0.0, frs[0] - fixed) / 1e9, std::max(0.0, frs[1] - fixed) / 1e9);
+                }
+            }
+        } else if (env_set("FLASH_SMALL_VRAM") || test_vram_any()) {
+            printf("small-VRAM mode off: %s; FLASH_SMALL_VRAM / FLASH_TEST_VRAM_GB have no effect\n", sp.why);
+        }
+    }
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {
@@ -252,28 +317,73 @@ int main(int argc, char** argv) {
         open_mtp_ft(mst, model);
     }
     HostTables ht;
-    // INT8 n-gram table when the model directory has it (FLASH_NGRAM=bf16 / int8 forces one)
+    // INT8 n-gram table when the model directory has it, else a low-bit copy when that is the only one
+    // (FLASH_NGRAM=bf16 / int8 / q6 / q5 / q4g32 forces one)
     const char* ngv = env_str("FLASH_NGRAM");
-    const bool ng8 = ngv ? !strcmp(ngv, "int8") : st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0");
+    const int ngf = ngram_fmt_env(ngv, [&](int f) {
+        return st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+    });
+    CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
+    CHECK(st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)), "%s",
+          ngram_missing_msg(ngv, ngf).c_str());
+    const bool ng8 = ngf != NG_BF16;
+    ht.ngfmt = ngf;
+    ht.ngrb = ngram_row_bytes(ngf);
     {
         const TensorInfo& emb = st.get("model.language_model.embed_tokens.weight");
         ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            if (ng8) ht.ngram8.push_back((const uint8_t*)st.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
-            else ht.ngram.push_back((const bf16*)st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
+            const TensorInfo& t = st.get(pe + ngram_tensor(ngf, i));
+            const std::string se = ngram_shape_err(ngf, t.dtype, t.shape, NGRAM_ROWS);  // (as qe_create)
+            CHECK(se.empty(), "%s: %s", (pe + ngram_tensor(ngf, i)).c_str(), se.c_str());
+            if (ng8) ht.ngram8.push_back((const uint8_t*)t.data);
+            else ht.ngram.push_back((const bf16*)t.data);
         }
+        if (ng8) ht.ngram8_file(st);  // [disk-tier-r4] (the mapping's file and offsets, for the disk tier's row reads)
         memcpy(ht.mult, st.get(pe + "layer_multipliers").data, 24);
         memcpy(ht.vsz, st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
         memcpy(ht.voff, st.get(pe + "ngram_heads_offsets").data, 8 * PLE_HEADS);
     }
     printf("[%.1fs] tensors mapped, embed pinned\n", secs());
+#ifdef QE_Q35
+    {  // [disk-tier-r3] the host plan's RAM tier for the cold experts (disk_tier.h, as qe_create; cold experts unbounded): the
+       // engine puts them on disk when they need more (FLASH_DISK_TIER: 0 off, 1 on)
+        DiskTierCfg& c = disk_tier_config();
+        c.model_dir = model;
+        qe_disktier::In t;
+        t.total = (double)qe_hostmem::total();
+        t.avail = (double)qe_hostmem::available(true);
+        const qe_hostmem::CgroupMem cg = qe_hostmem::cgroup_mem();
+        t.cg_limit = cg.limit;
+        t.cg_anon = cg.anon;
+        if (env_set("QE_HOST_RESERVE_GB")) t.reserve = std::max(0.0, env_double("QE_HOST_RESERVE_GB", 0.0)) * 1e9;
+        if (env_set("QE_HOST_BASE_GB")) t.base = std::max(0.0, env_double("QE_HOST_BASE_GB", 0.0)) * 1e9;
+        t.fixed = (double)st.get("model.language_model.embed_tokens.weight").nbytes + (env_int("FLASH_HEAD4R", 16) > 0 ? (double)VOCAB * H * 2 : 0.0);
+        const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
+        for (int i = 0; i < 128; i++)
+            t.ngram += (double)(ng8 ? st.get(pe + "ngram_q8.shard_" + std::to_string(i)) : st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight")).nbytes;
+        t.ngram_pinned = kdraft > 0 && env_int("FLASH_NGRAM_PIN", 1) != 0;
+        // [disk-tier-r45fix] (review M2) the disk tier's n-gram row cache (table not pinned), before the RAM tier is sized
+        if (env_int("FLASH_NGRAM_ROWCACHE", 1) != 0)
+            t.ngram_rowcache = qe_disktier::ngram_rowcache_bytes((size_t)std::max(0, env_int("FLASH_NGRAM_ROWCACHE_MB", 512)) << 20, ht.ngrb);
+        t.unit = (double)NGRP * (double)GRP_BYTES;
+        t.cold = 1e15;  // (unbounded: the tier the host can hold)
+        t.floor = (double)qe_disktier::floor_experts(NE, TOPK, 3LL * std::clamp(max_seqs_env(), 1, kMaxSlots)) * t.unit;
+        if (env_set("FLASH_DISK_RAM_GB")) t.ram_cap = std::max(0.0, env_double("FLASH_DISK_RAM_GB", 0.0)) * 1e9;
+        const qe_disktier::Out o = qe_disktier::plan(t);
+        c.plan_tier = o.tier;
+        c.plan_floor = t.floor;
+        printf("expert tiers: host RAM tier for the cold experts %.2f GB (%s; room %.2f GB, free now %.2f GB above the margin %.2f GB%s)\n",
+               o.tier / 1e9, o.bound.c_str(), o.room / 1e9, o.room_now / 1e9, o.margin / 1e9, cg.limit > 0 ? ", cgroup limit" : "");
+    }
+#endif
     NgramDev ngd{};
     if (kdraft > 0) {  // n-gram table pinned + mapped for the device-side gather of the speculative step
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return ng8 ? st.get(pe + "ngram_q8.shard_" + std::to_string(i)) : st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
+            return st.get(pe + ngram_tensor(ngf, i));
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -297,6 +407,7 @@ int main(int argc, char** argv) {
             else { ngd.shard[i] = (const bf16*)dp; ht.ngram[i] = (const bf16*)h; }
         }
         ngd.is8 = ng8;
+        ngd.fmt = ngf;
         memcpy(ngd.mult, ht.mult, sizeof(ngd.mult));
         memcpy(ngd.vsz, ht.vsz, sizeof(ngd.vsz));
         memcpy(ngd.voff, ht.voff, sizeof(ngd.voff));
@@ -428,6 +539,7 @@ int main(int argc, char** argv) {
             cp_holds.push_back(h);
         }
     }
+    if (env_str("FLASH_RTRACE")) rtrace_owner() = 1;  // [disk-tier-r01fix] the first rank-0 worker allocates the ring (review L4)
     {
         // one thread per card; ranks sharing a card (TP4 on 3 cards: --dev 0,1,2,2, a test) load one after the other, each
         // sizing its expert cache to its share of what is free then
@@ -442,6 +554,8 @@ int main(int argc, char** argv) {
                     const int r = mine[j];
                     CUDA_CHECK(cudaSetDevice(d));
                     W[r] = new Worker(plans[r], devs[r], comm, ctx);
+                    // [f1-gpums] per-step GPU times for the summaries below, which read W[0] only (the server keeps none)
+                    if (r == 0) W[r]->keep_gpu_ms_ = true;
                     W[r]->set_cold(cold);
                     W[r]->set_expert_prior(prior);
                     W[r]->set_draft_vocab(draft_ids);
@@ -866,6 +980,9 @@ int main(int argc, char** argv) {
             }
         });
     auto pool_run = [&]() {
+        // [disk-tier-r23fix] (review H1) one driver-gate Step per forward, as the server's FE::run: the disk tier's slab thread
+        // (registrations, the idle eviction) runs between forwards, never next to their launches or graph captures
+        qe_drv::Step gate;
         done.store(0);
         go.fetch_add(1, std::memory_order_acq_rel);
         job(0);
@@ -1054,6 +1171,7 @@ int main(int argc, char** argv) {
                 }
             printf("rep %d: first differing layer %d (diff %.3g)\n", rep, first, md);
         }
+        for (auto* w : W) w->dt_stop();  // [disk-tier-r23fix] (review M6) the disk tier stops before exit
         quit.store(true);
         for (auto& t : pool) t.join();
         return 0;
@@ -1083,6 +1201,7 @@ int main(int argc, char** argv) {
             fwrite(stv.data(), 4, stv.size(), f);
             fclose(f);
         }
+        for (auto* w : W) w->dt_stop();  // [disk-tier-r23fix] (review M6) the disk tier stops before exit
         quit.store(true);
         for (auto& t : pool) t.join();
         return 0;
@@ -1395,6 +1514,7 @@ int main(int argc, char** argv) {
         FILE* f = fopen(env_str("FLASH_LOGITS_NEXT"), "wb");
         fwrite(logits.data(), 4, nv0, f);
         fclose(f);
+        for (auto* w : W) w->dt_stop();  // [disk-tier-r23fix] (review M6) the disk tier stops before exit
         quit.store(true);
         for (auto& t : pool) t.join();
         return 0;
@@ -1546,7 +1666,7 @@ int main(int argc, char** argv) {
             prev_lk = lk;
             static const bool lklog = env_int("FLASH_LK_LOG", 0);
             if (lklog)  // per step: lookup?, rows - 1, emitted, GPU ms, then the next step's match length and drafts
-                printf("lkstep %d %d %d %.3f %d %d\n", (int)lk, ks, em[MAXM], W[0]->gpu_ms_.empty() ? 0.f : W[0]->gpu_ms_.back(),
+                printf("lkstep %d %d %d %.3f %d %d\n", (int)lk, ks, em[MAXM], W[0]->gpu_ms_last_,
                        W[0]->lookup_match(), W[0]->lookup_drafts());
             Lnext = W[0]->lookup_drafts();
         }
@@ -1569,6 +1689,9 @@ int main(int argc, char** argv) {
             const long long s1 = W[0]->dfl_steps(1), s0 = W[0]->dfl_steps(0);
             printf("dflash steps: %lld DFlash2 block %d, %lld MTP k=%d (tokens/step DFlash2 %.2f, MTP %.2f)\n", s1, W[0]->dfl_b(), s0, kdraft,
                    s1 ? (double)W[0]->dfl_toks(1) / s1 : 0.0, s0 ? (double)W[0]->dfl_toks(0) / s0 : 0.0);
+            printf("dflash verified drafts per DFlash2 step (0..7):");  // [q4-dfl-adapt]
+            for (int k = 0; k < 8; k++) printf(" %lld", W[0]->dfl_kvh(k));
+            printf("\n");
         }
         printf("MTP k=%d (device loop): %d steps, %.2f tokens/step, %.1f tok/s; cold group hits %.2f/step (all cards, incl. prompt)\n",
                kdraft, steps, (double)(gen_toks.size() - 1) / steps, (gen_toks.size() - 1) / el, (double)ch / steps);
@@ -1638,6 +1761,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < per.size(); i++) fprintf(f, "%d %.3f\n", per[i], i < g.size() ? g[i] : 0.f);
         fclose(f);
     }
+    if (env_str("FLASH_RTRACE")) W[0]->rtrace_dump(env_str("FLASH_RTRACE"));  // [disk-tier-r1]
     if (env_str("FLASH_STATS")) {  // append routing counts ([49][512] int32) to the file
         std::vector<int> stv;
         W[0]->get_stats(stv);
@@ -1645,6 +1769,7 @@ int main(int argc, char** argv) {
         fwrite(stv.data(), 4, stv.size(), f);
         fclose(f);
     }
+    for (auto* w : W) w->dt_stop();  // [disk-tier-r23fix] (review M6) the disk tier stops before exit
     quit.store(true);
     for (auto& t : pool) t.join();
     printf("ids:");

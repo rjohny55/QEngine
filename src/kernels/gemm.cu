@@ -4,6 +4,7 @@
 // staged through shared memory with cp.async and read as B fragments with ldmatrix.
 #include "kernels/cuda_compat.cuh"
 #include "../env.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <map>
@@ -12,13 +13,16 @@
 #include <string>
 #include <tuple>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <vector>
 #include <algorithm>
 #include <unistd.h>
 
+// [gemm-src-key] a new local header with kernel code must also go into QE_GEMM_SRC_FILES (CMakeLists.txt)
 #include "gemv.cuh"
 #include "q8_layout.h"
+#include "gemm_tune_key.h"  // (the tuning table's key: host code only, not in QE_GEMM_SRC_FILES)
 
 namespace {
 
@@ -3325,7 +3329,7 @@ static void tl_reserve(const char* what, size_t bytes) {
     void* p = nullptr;
     if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation && g_tl_res_throw) {
         (void)cudaGetLastError();
-        throw std::bad_alloc();
+        throw QeDevOom();
     } else {
         CUDA_CHECK(r);
     }
@@ -4120,17 +4124,21 @@ using TuneKey = std::tuple<int, int, int, bool>;
 using TuneMap = std::map<TuneKey, std::pair<int, int>>;
 thread_local std::map<int, TuneMap> tl_tuned;  // device ordinal -> choices (this thread's copy)
 thread_local bool tl_tune_defer = false;       // gemm_tune_defer: save once at the end of a batch
-bool g_tune_default = true;                    // gemm_tune_default
+// gemm_tune_default; atomic because it is read at every GEMM call and may be set while other host threads launch
+// GEMMs ([f18-fix], f1_f8_review L2)
+std::atomic<bool> g_tune_default{true};
 bool gemm_tune_on() {
-    static const bool on = env_set("QE_GEMM_TUNE") ? env_int("QE_GEMM_TUNE", 1) != 0 : g_tune_default;
-    return on;
+    // [f8-w8v] only the env is cached; gemm_tune_default is read at every call, so a call takes effect for the GEMMs
+    // tuned after it (shapes already in tl_tuned and graphs captured before it keep their choice)
+    static const int env = env_set("QE_GEMM_TUNE") ? env_int("QE_GEMM_TUNE", 1) != 0 : -1;
+    return env >= 0 ? env != 0 : g_tune_default.load(std::memory_order_relaxed);
 }
 
 // Persisted tuning table: the timed choice differs between processes
 // (noise), so does the rounding of everything downstream. The first process that tunes a key writes
 // it to a small text file; later processes use the stored choice without timing (bit-identical
 // results across restarts) and only tune keys the file lacks. The header fingerprints everything
-// the choice depends on (build of this file, candidate list, CUDA runtime / driver, model, the
+// the choice depends on (GEMM source hash, nvcc, archs, candidate list, CUDA driver, model, the
 // environment variables that change the GEMM kernels); a device section is matched by its PCI bus
 // id, name and SM count. Any mismatch or a malformed file: ignored and rewritten. Written via a
 // temporary file + rename (a reader sees the old or the new file, never a half-written one).
@@ -4142,6 +4150,8 @@ struct TuneStore {
     bool on = false, loaded = false, dirty = false, warned = false, pruned = false, retune = false;
     std::string path, header, dir, prefix;  // dir, prefix: default location (tune_prune)
     std::map<std::string, TuneMap> devs;  // device line -> choices
+    // [gemm-rt-key] version-2 tables of this setup (path, header): read when the version-3 file is missing, then saved as it
+    std::vector<std::pair<std::string, std::string>> legacy;
 };
 TuneStore& tune_store() {
     static TuneStore s;
@@ -4160,8 +4170,8 @@ std::string tune_dev_line(int dev) {
     return b;
 }
 // Parses path; false (message on stderr) unless the header matches and the file is complete.
-bool tune_read(const TuneStore& s, std::map<std::string, TuneMap>& out, bool verbose) {
-    FILE* f = fopen(s.path.c_str(), "r");
+bool tune_read(const std::string& path, const std::string& header, std::map<std::string, TuneMap>& out, bool verbose) {
+    FILE* f = fopen(path.c_str(), "r");
     if (!f) return false;
     std::string hdr, line, dev;
     bool ok = false, in_hdr = true;
@@ -4172,8 +4182,8 @@ bool tune_read(const TuneStore& s, std::map<std::string, TuneMap>& out, bool ver
         if (!line.empty() && line.back() == '\n') line.pop_back();
         if (line == "end") { ok = true; break; }
         if (line.rfind("device ", 0) == 0) {
-            if (in_hdr && hdr != s.header) {
-                if (verbose) fprintf(stderr, "gemm tune: %s is for another build / model / setup, retuning\n", s.path.c_str());
+            if (in_hdr && hdr != header) {
+                if (verbose) fprintf(stderr, "gemm tune: %s is for another build / model / setup, retuning\n", path.c_str());
                 fclose(f);
                 return false;
             }
@@ -4190,14 +4200,15 @@ bool tune_read(const TuneStore& s, std::map<std::string, TuneMap>& out, bool ver
         m[dev][std::make_tuple(n, k, b, g != 0)] = std::make_pair(ci, ks);
     }
     fclose(f);
-    if (ok && in_hdr && hdr != s.header) ok = false;  // header only, another setup
+    if (ok && in_hdr && hdr != header) ok = false;  // header only, another setup
     if (!ok) {
-        if (verbose) fprintf(stderr, "gemm tune: %s is malformed or truncated, ignored\n", s.path.c_str());
+        if (verbose) fprintf(stderr, "gemm tune: %s is malformed or truncated, ignored\n", path.c_str());
         return false;
     }
     out = std::move(m);
     return true;
 }
+void tune_save(TuneStore& s);
 void tune_load(TuneStore& s) {  // under s.mu
     if (s.loaded || !s.on) return;
     s.loaded = true;
@@ -4206,14 +4217,30 @@ void tune_load(TuneStore& s) {  // under s.mu
         s.retune = true;
         return;
     }
-    if (tune_read(s, s.devs, true)) {
-        size_t n = 0;
-        for (auto& d : s.devs) n += d.second.size();
-        fprintf(stderr, "gemm tune: %zu stored choices (%zu devices) from %s\n", n, s.devs.size(), s.path.c_str());
+    std::string from;  // [gemm-rt-key] a version-2 table this setup's table is taken from
+    bool got = tune_read(s.path, s.header, s.devs, false);
+    for (size_t i = 0; !got && i < s.legacy.size(); i++)
+        if (tune_read(s.legacy[i].first, s.legacy[i].second, s.devs, false)) { got = true; from = s.legacy[i].first; }
+    if (!got) {
+        tune_read(s.path, s.header, s.devs, true);  // (only for its message: another setup / malformed; a missing file is quiet)
+        return;
     }
+    size_t n = 0;
+    for (auto& d : s.devs) n += d.second.size();
+    if (from.empty()) {
+        fprintf(stderr, "gemm tune: %zu stored choices (%zu devices) from %s\n", n, s.devs.size(), s.path.c_str());
+        utimensat(AT_FDCWD, s.path.c_str(), nullptr, 0);  // used now: tune_prune keeps the newest by mtime
+        return;
+    }
+    // (same choices, no retune: written at once under the new key, the old file stays for older builds)
+    fprintf(stderr, "gemm tune: %zu stored choices (%zu devices) from %s (older key with the CUDA runtime version), kept as %s\n", n,
+            s.devs.size(), from.c_str(), s.path.c_str());
+    s.dirty = true;
+    tune_save(s);
 }
 constexpr int kTuneKeep = 8;
-// Default location: keep the newest kTuneKeep tables of this model (by modification time), so
+// Default location: keep the newest kTuneKeep tables of this model (by modification time, which a
+// successful load also updates, so a table that is only read stays), so
 // setups that are no longer used (old worktrees, env experiments) do not pile up.
 void tune_prune(TuneStore& s) {
     if (s.pruned || s.prefix.empty()) return;
@@ -4235,7 +4262,7 @@ void tune_save(TuneStore& s) {  // under s.mu
     if (!s.on || !s.dirty) return;
     s.dirty = false;
     std::map<std::string, TuneMap> disk;  // another process may have added keys / devices meanwhile
-    if (!s.retune && tune_read(s, disk, false))
+    if (!s.retune && tune_read(s.path, s.header, disk, false))
         for (auto& d : disk)
             for (auto& e : d.second) s.devs[d.first].emplace(e.first, e.second);  // ours win
     const size_t sl = s.path.rfind('/');
@@ -4306,6 +4333,18 @@ void gemm_reserve_multi(bool on) { tl_reserve_multi(on); }  // (was defined insi
 size_t qe_ws_alloc(void** p, size_t bytes, const char* what) { return tl_alloc(p, bytes, what); }
 void qe_ws_reserve(const char* what, size_t bytes) { tl_reserve(what, bytes); }
 void qe_ws_oom_throw(bool on) { g_tl_res_throw = on; }
+size_t qe_ws_release_dev(int dev) {
+    size_t b = qe_ws_release_more(dev);
+    std::lock_guard<std::mutex> g(g_tl_res_mu);
+    for (auto it = g_tl_res.begin(); it != g_tl_res.end();) {
+        if (it->first.first != dev) { ++it; continue; }
+        cudaFree(it->second.first);
+        b += it->second.second;
+        it = g_tl_res.erase(it);
+    }
+    (void)cudaGetLastError();
+    return b;
+}
 size_t qe_ws_release_more(int dev) {
     std::lock_guard<std::mutex> g(g_tl_res_mu);
     size_t b = 0;
@@ -4326,42 +4365,72 @@ void gemm_tune_set_model(const std::string& model) {
     int rt = 0, drv = 0;
     cudaRuntimeGetVersion(&rt);
     cudaDriverGetVersion(&drv);
-    // setup: everything but the build time (it names the file, so tests / servers with another env,
-    // MTP head or worktree keep their own tables instead of overwriting one another)
-    std::string setup = "build " __FILE__ "\n";
-    setup += "cands 32x1:0.80 64x1:0.93 128x1:1.0 128x2:0.96 ks1,2,4 bucket64 tuner median-rr warmup1 ab3% reps" +
-             std::to_string(std::max(1, env_int("QE_GEMM_TUNE_REPS", 7))) + "\n";
-    setup += "cuda runtime " + std::to_string(rt) + " driver " + std::to_string(drv) + "\n";
-    setup += "model " + model + "\n";
-    setup += "env";
-    for (const char* e : kTuneEnv) setup += std::string(" ") + e + "=" + (env_str(e) ? env_str(e) : "-");
-    setup += "\n";
-    // a rebuilt gemm.cu (kernels may have changed): same file, retuned
-    s.header = "qengine-gemm-tune 1\nbuilt " __DATE__ " " __TIME__ "\n" + setup;
-    if (f) s.path = f;
-    else {
+    // setup: everything the choice depends on (it names the file, so tests / servers with another env or MTP head keep
+    // their own tables instead of overwriting one another). [gemm-src-key] The GEMM code is identified by a hash of its
+    // sources (CMake: QE_GEMM_SRC_HASH = sha256 of gemm.cu, gemv.cuh, q8_layout.h), not by the build's path and time,
+    // so builds / worktrees with the same GEMM code share one table and keep the same choices (a rebuild no longer
+    // redraws the near-ties); changed GEMM code gets a new hash, a new file and a fresh tune. Without the define (a
+    // build outside CMake): the old per-build key. [gemm-rt-key] Version 3: no CUDA runtime line (gemm_tune_key.h).
+    qe_tune::KeyParts kp;
+#ifdef QE_GEMM_SRC_HASH
+    kp.src = "gemm src " QE_GEMM_SRC_HASH;
+#else
+    kp.src = "build " __FILE__ " " __DATE__ " " __TIME__;
+#endif
+#ifdef __CUDACC_VER_MAJOR__
+    kp.nvcc = "nvcc " + std::to_string(__CUDACC_VER_MAJOR__) + "." + std::to_string(__CUDACC_VER_MINOR__) + "." +
+              std::to_string(__CUDACC_VER_BUILD__);
+#endif
+#ifdef QE_CUDA_ARCHS
+    kp.archs = "archs " QE_CUDA_ARCHS;
+#endif
+    kp.cands = "cands 32x1:0.80 64x1:0.93 128x1:1.0 128x2:0.96 ks1,2,4 bucket64 tuner median-rr warmup1 ab3% reps" +
+               std::to_string(std::max(1, env_int("QE_GEMM_TUNE_REPS", 7)));
+    kp.rt = rt;
+    kp.drv = drv;
+    kp.model = model;
+    kp.env = "env";
+    for (const char* e : kTuneEnv) kp.env += std::string(" ") + e + "=" + (env_str(e) ? env_str(e) : "-");
+    const std::string setup = qe_tune::setup(kp, false);
+    s.header = qe_tune::header(setup, false);
+    // the version-2 tables this one is taken from when it does not exist yet: this setup with the runtime this process
+    // reports, under this build's GEMM source hash or an earlier one with the same kernels (qe_tune::compat_src)
+    std::vector<std::string> lsetups;
+    for (const std::string& src : qe_tune::compat_src(kp.src)) {
+        qe_tune::KeyParts lp = kp;
+        lp.src = src;
+        lsetups.push_back(qe_tune::setup(lp, true));
+    }
+    s.legacy.clear();
+    if (f) {
+        s.path = f;
+        // (an explicit file of the old version is read and rewritten in place)
+        for (const std::string& ls : lsetups) s.legacy.emplace_back(f, qe_tune::header(ls, true));
+    } else {
+#ifdef _WIN32
+        constexpr const char* kSep = "/\\";
+#else
+        constexpr const char* kSep = "/";
+#endif
         const char* xdg = env_str("XDG_CACHE_HOME");
         const char* home = env_str("HOME");
         if (xdg && *xdg) s.dir = std::string(xdg) + "/qengine";
         else if (home && *home) s.dir = std::string(home) + "/.cache/qengine";
+#ifdef _WIN32  // manual start without HOME (the launcher sets HOME to its data folder)
+        else if (const char* la = env_str("LOCALAPPDATA"); la && *la) s.dir = std::string(la) + "/qengine";
+        else if (const char* up = env_str("USERPROFILE"); up && *up) s.dir = std::string(up) + "/.cache/qengine";
+#endif
         else return;
-        std::string m = model.substr(0, model.find('|'));
-        while (m.size() > 1 && m.back() == '/') m.pop_back();
-        std::string base = m.substr(m.rfind('/') + 1);
-        for (char& c : base)
-            if (!isalnum((unsigned char)c) && c != '-' && c != '_' && c != '.') c = '_';
-        unsigned long long h = 1469598103934665603ull;  // FNV-1a
-        for (unsigned char c : setup) h = (h ^ c) * 1099511628211ull;
-        char hx[16];
-        snprintf(hx, sizeof(hx), "%08llx", (h ^ (h >> 32)) & 0xffffffffull);
-        s.prefix = "gemm_tune-" + (base.empty() ? std::string("model") : base) + "-";
-        s.path = s.dir + "/" + s.prefix + hx + ".txt";
+        s.prefix = qe_tune::file_prefix(model, kSep);
+        s.path = s.dir + "/" + s.prefix + qe_tune::file_hash(setup) + ".txt";
+        for (const std::string& ls : lsetups)
+            s.legacy.emplace_back(s.dir + "/" + s.prefix + qe_tune::file_hash(ls) + ".txt", qe_tune::header(ls, true));
     }
     s.on = true;
     s.loaded = false;
 }
 
-void gemm_tune_default(bool on) { g_tune_default = on; }
+void gemm_tune_default(bool on) { g_tune_default.store(on, std::memory_order_relaxed); }
 
 void gemm_tune_defer(bool on) {
     tl_tune_defer = on;

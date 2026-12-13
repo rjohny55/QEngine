@@ -1,0 +1,343 @@
+# Docker images of QEngine, built on a GitHub-hosted runner from the release tag and pushed to the GitHub Container
+# Registry: <image>:<version> (text only, VISION=0) and <image>:<version>-vision (with the image encoder), from the
+# repository's Dockerfile with CUDA_ARCHS (default 86;89;120), VERSION and REVISION (the tagged commit) as build args.
+# `latest` and `vision` move only for a stable tag (a version without '-'); a pre-release tag (v2.1-preview.1, v2.0-rc1)
+# never moves them. Manual runs (workflow_dispatch) build and smoke-test; they push only with push=true.
+# Before anything is pushed, the Dockerfile's test stage (docker build --target test: ctest + the model-free Python
+# tests, no GPU) runs on the same build stage, and the init check (tini as PID 1: docker stop, exit status, core dump)
+# runs on both images; a failing test stops the job.
+# Compiler cache: the Dockerfile compiles through ccache in a BuildKit cache mount; this workflow restores that cache
+# from the Actions cache before the build and saves it after, so a build recompiles only the translation units whose
+# input changed. A run can restore only caches of its own ref or of the default branch, so a tag run cannot reuse the
+# cache of an earlier tag: a push to the default branch that touches the engine sources runs a cache-only build (build
+# stage, no images, no push) whose cache every later tag run restores. GitHub drops a cache entry not used for 7 days,
+# so a scheduled cache-only run (twice a week, all hits) keeps it alive between releases.
+name: docker-release
+
+on:
+  push:
+    tags: ["v*"]
+    # cache-only build; path filters apply to branch pushes only (a tag push always runs)
+    branches: [main]
+    paths: [src/**, CMakeLists.txt, Dockerfile, .dockerignore, .github/workflows/docker-release.yml]
+  schedule:
+    - cron: "23 4 * * 1,4"   # cache-only build, keeps the default-branch compiler cache from expiring
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "tag, branch or commit to build (default: the selected ref)"
+        required: false
+        default: ""
+      cuda_archs:
+        description: "CUDA SASS targets (default 86;89;120 as the Dockerfile)"
+        required: false
+        default: ""
+      image:
+        description: "image name (default ghcr.io/<repository owner>/qengine)"
+        required: false
+        default: ""
+      push:
+        description: "push the images (latest / vision move only when ref is the stable tag v<VERSION>)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-release-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+env:
+  REF: ${{ github.event.inputs.ref || github.ref }}
+  # ccache directory moved between the Actions cache and the BuildKit cache mount (id qe-ccache in the Dockerfile)
+  CCACHE_HOST: /tmp/qe-ccache
+
+jobs:
+  images:
+    name: images (text + vision)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space (preinstalled SDKs the build does not use), extra swap
+        run: |
+          df -h / /mnt || true
+          # both images + build need about 25 GB on /; delete the preinstalled SDKs only when less than 50 GB is free
+          # (the deletion alone takes minutes; a 4-core runner has about 88 GB free)
+          if [ "$(df --output=avail -k / | tail -1)" -lt 50000000 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+                        /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules \
+                        /opt/microsoft /opt/google /usr/lib/jvm || true
+            docker system prune -af >/dev/null || true
+          fi
+          # extra swap on /mnt: nvcc for three GPU targets needs more memory per job than the runner has
+          if [ -d /mnt ] && [ "$(df --output=avail -k /mnt | tail -1)" -gt 30000000 ]; then
+            sudo fallocate -l 16G /mnt/qe-swap && sudo chmod 600 /mnt/qe-swap && sudo mkswap /mnt/qe-swap >/dev/null \
+              && sudo swapon /mnt/qe-swap || true
+          fi
+          df -h / /mnt || true; free -g; nproc
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Version, tags
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_ARCHS: ${{ github.event.inputs.cuda_archs }}
+          IN_IMAGE: ${{ github.event.inputs.image }}
+          IN_PUSH: ${{ github.event.inputs.push }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          V="$(tr -d '[:space:]' < VERSION)"
+          REV="$(git rev-parse HEAD)"
+          ARCHS="${IN_ARCHS:-86;89;120}"
+          IMG="${IN_IMAGE:-ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/qengine}"
+          TAG=""
+          CACHE_ONLY=false
+          if [ "$EVENT" = schedule ] || { [ "$EVENT" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; }; then
+            CACHE_ONLY=true; PUSH=false   # default-branch push or schedule: compiler cache only
+          elif [ "$EVENT" = push ]; then
+            TAG="${GITHUB_REF_NAME}"
+            [ "$TAG" = "v$V" ] || { echo "::error::tag $TAG does not match VERSION $V"; exit 1; }
+            PUSH=true
+          else
+            PUSH="${IN_PUSH:-false}"
+            [ "$(git describe --exact-match --tags HEAD 2>/dev/null || true)" = "v$V" ] && TAG="v$V" || true
+          fi
+          MOVE=false
+          # latest / vision: only a stable release tag (no '-' in the version) that names this commit
+          if [ "$PUSH" = true ] && [ -n "$TAG" ] && [[ "$V" != *-* ]]; then MOVE=true; fi
+          {
+            echo "version=$V"; echo "revision=$REV"; echo "archs=$ARCHS"; echo "image=$IMG"
+            echo "push=$PUSH"; echo "move=$MOVE"; echo "cache_only=$CACHE_ONLY"
+            echo "cache_key=qe-ccache-v1-$(echo "$ARCHS" | tr -c '0-9a-zA-Z\n' '-')"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $V, revision $REV, archs $ARCHS, image $IMG, push $PUSH, move latest/vision $MOVE, cache only $CACHE_ONLY"
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_HOST }}
+          key: ${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.meta.outputs.cache_key }}-
+
+      - name: Compiler cache into the BuildKit cache mount
+        run: |
+          mkdir -p "$CCACHE_HOST"; du -sh "$CCACHE_HOST"
+          printf 'FROM busybox:1.37\nARG BUST\nRUN --mount=type=cache,id=qe-ccache,target=/root/.ccache --mount=type=bind,target=/in cp -a /in/. /root/.ccache/ && du -sh /root/.ccache\n' \
+            | DOCKER_BUILDKIT=1 docker build --progress=plain --build-arg "BUST=$GITHUB_RUN_ID-$(date +%s)" -f - "$CCACHE_HOST"
+
+      - name: Build stage only (compiler cache)
+        if: steps.meta.outputs.cache_only == 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain --target build \
+            --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
+
+      - name: Build the text-only image (VISION=0)
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMG:$V" \
+            --build-arg VISION=0 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
+          df -h /
+
+      # the Dockerfile's test stage on top of the same build stage (no GPU, no model): ctest + the model-free Python
+      # tests; a failure stops the job, so nothing is pushed
+      - name: CPU tests (docker build --target test; reuses the build stage)
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+        run: |
+          set -o pipefail
+          DOCKER_BUILDKIT=1 docker build --progress=plain --target test \
+            --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" . 2>&1 | tee test.log
+          grep -E 'tests passed|python CPU tests:' test.log | sed 's/^#[0-9]* [0-9.]* //' || echo "test stage cached (passed before)"
+
+      - name: Build the vision image (VISION=1; reuses the build stage)
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMG:$V-vision" \
+            --build-arg VISION=1 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
+          docker images; df -h /
+
+      - name: Compiler cache out of the BuildKit cache mount
+        id: ccache_out
+        run: |
+          rm -rf "$CCACHE_HOST.new"; mkdir -p "$CCACHE_HOST.new" "$RUNNER_TEMP/empty"
+          printf 'FROM busybox:1.37 AS c\nARG BUST\nRUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir /out && cp -a /root/.ccache/. /out/\nFROM scratch\nCOPY --from=c /out /\n' \
+            | DOCKER_BUILDKIT=1 docker build --progress=plain --build-arg "BUST=$GITHUB_RUN_ID-$(date +%s)" -f - \
+                -o "type=local,dest=$CCACHE_HOST.new" "$RUNNER_TEMP/empty"
+          rm -rf "$CCACHE_HOST"; mv "$CCACHE_HOST.new" "$CCACHE_HOST"; du -sh "$CCACHE_HOST"
+          docker builder prune -af >/dev/null || true
+          df -h /
+
+      - name: Save the compiler cache
+        if: always() && steps.ccache_out.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_HOST }}
+          key: ${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Smoke test (no GPU) - version, build hash, libraries resolve, server --help
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          for t in "$V" "$V-vision"; do
+            echo "=== $IMG:$t"
+            got="$(docker run --rm --entrypoint cat "$IMG:$t" /app/VERSION | tr -d '[:space:]')"
+            [ "$got" = "$V" ] || { echo "::error::$t: VERSION $got, expected $V"; exit 1; }
+            b="$(docker run --rm --entrypoint cat "$IMG:$t" /app/build/qe_build.txt | tr -d '[:space:]')"
+            case "$REV" in "$b"*) ;; *) echo "::error::$t: build hash $b is not $REV"; exit 1 ;; esac
+            docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.version" }} {{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMG:$t"
+            # every engine library links; libcuda.so.1 comes from the host driver at run time
+            docker run --rm --entrypoint bash "$IMG:$t" -c '
+              set -e; n=0
+              for f in build/libqengine.so build/libqflash.so build/libqflash_q35.so build/libqglm.so \
+                       build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so; do
+                [ -f "$f" ] || { echo "missing $f"; exit 1; }
+                m=$(ldd "$f" | grep "not found" | grep -v -E "libcuda\.so\.1|libnvidia-ml" || true)
+                [ -z "$m" ] || { echo "$f: $m"; exit 1; }; n=$((n+1))
+              done; echo "$n engine libraries link"'
+            docker run --rm --entrypoint python3 "$IMG:$t" server/app.py --help > help.txt
+            head -3 help.txt; grep -q -- '--model' help.txt
+          done
+          docker run --rm --entrypoint python3 "$IMG:$V-vision" -c 'import torch, PIL, safetensors; print("torch", torch.__version__)'
+
+      # The image's init (tini) under the image's own entry point, no GPU: the server must not be PID 1, docker stop
+      # must end it cleanly, and its exit status must come through (abort = 134, with a core under QE_CORE_DUMP=1).
+      # The whole chain runs: tini -> qengine-entrypoint -> server/run.sh -> $PYTHON server/app.py ...; a mounted
+      # stand-in for python3 (PYTHON, read by run.sh) takes the place of the server and acts as its signal paths do.
+      # "before" rows run the old chain (the entry point as PID 1) for comparison and are not checked.
+      - name: Init and signals (no GPU) - not PID 1, docker stop, exit status, core dump
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/initcheck"; mkdir -p "$T/m" "$T/cores"; echo '{}' > "$T/m/config.json"; chmod 777 "$T/cores"
+          cat > "$T/fakepy" <<'PY'
+          #!/usr/bin/env python3
+          # stands in for `python3 server/app.py ...` (run.sh's PYTHON); QE_TEST_MODE: term (as app.py: SIGTERM ends
+          # with exit 0) or abort (faulthandler on, as app.py, then abort())
+          import faulthandler, os, resource, signal, sys, time
+          mode = os.environ.get("QE_TEST_MODE", "term")
+          print("fake server pid %d, pid 1 = %s, args %s, core limit %s" % (os.getpid(), open("/proc/1/comm").read().strip(),
+                " ".join(sys.argv[1:2]), resource.getrlimit(resource.RLIMIT_CORE)[0]), flush=True)
+          faulthandler.enable()
+          if mode == "abort":
+              os.abort()
+          def on_term(n, f):
+              print("signal %d received" % n, flush=True)
+              os._exit(0)
+          signal.signal(signal.SIGTERM, on_term)
+          signal.signal(signal.SIGINT, on_term)
+          print("ready", flush=True)
+          while True:
+              time.sleep(1)
+          PY
+          chmod +x "$T/fakepy"
+          sudo sysctl -w kernel.core_pattern=/cores/core.%e.%p
+          n=0; fails=0
+          check() { n=$((n+1)); if [ "$2" = "$3" ]; then echo "PASS $1: $2"; else echo "::error::FAIL $1: got '$2', expected '$3'"; fails=$((fails+1)); fi; }
+          MNT=(-v "$T/m:/m:ro" -v "$T/fakepy:/fakepy:ro" -v "$T/cores:/cores" -e QE_MODEL=/m)
+          term_case() {  # <image> <label> [docker run args]: start, check PID 1, docker stop, status
+            local img="$1" lab="$2"; shift 2
+            docker rm -f qe-init >/dev/null 2>&1 || true
+            docker run -d --name qe-init "${MNT[@]}" -e PYTHON=/fakepy "$@" "$img" >/dev/null
+            for _ in $(seq 120); do grep -q '^ready' <(docker logs qe-init 2>&1) && break; sleep 0.5; done
+            docker logs qe-init 2>&1 | grep 'fake server' || true
+            p1="$(docker exec qe-init cat /proc/1/comm || echo none)"; sp="$(docker logs qe-init 2>&1 | sed -n 's/^fake server pid \([0-9]*\).*/\1/p')"
+            t0=$(date +%s%N); docker stop -t 30 qe-init >/dev/null; t1=$(date +%s%N)
+            ms=$(( (t1 - t0) / 1000000 )); rc="$(docker inspect -f '{{.State.ExitCode}}' qe-init)"
+            got="$(docker logs qe-init 2>&1 | grep -c 'signal 15 received' || true)"
+            docker rm qe-init >/dev/null
+            echo "$lab: pid 1 = $p1, server pid $sp, docker stop $ms ms, exit $rc, SIGTERM seen $got"
+            TERM_P1="$p1"; TERM_SP="$sp"; TERM_MS="$ms"; TERM_RC="$rc"; TERM_SEEN="$got"
+          }
+          abort_case() {  # <image> <label> <QE_CORE_DUMP> [docker run args]: exit status and core files
+            local img="$1" lab="$2" cd="$3"; shift 3
+            sudo rm -f "$T"/cores/core.* || true
+            rc=0; docker run --rm "${MNT[@]}" -e PYTHON=/fakepy -e QE_TEST_MODE=abort -e QE_CORE_DUMP="$cd" "$@" "$img" \
+              > "$T/abort.log" 2>&1 || rc=$?
+            grep -E 'fake server|Fatal Python error' "$T/abort.log" || true
+            cores=$(sudo find "$T/cores" -name 'core.*' | wc -l)
+            echo "$lab: exit $rc, core files $cores"
+            ABORT_RC="$rc"; ABORT_CORES="$cores"
+          }
+          for t in "$V" "$V-vision"; do
+            img="$IMG:$t"; echo "=== $img"
+            check "$t entry point" "$(docker inspect -f '{{json .Config.Entrypoint}}' "$img")" \
+              '["/usr/bin/tini","-s","--","/usr/local/bin/qengine-entrypoint"]'
+            rc=0; docker run --rm "$img" > "$T/nomodel.log" 2>&1 || rc=$?
+            check "$t no model: entry point's exit status" "$rc" 1
+            rc=0; docker run --rm "${MNT[@]}" "$img" --help > "$T/help.txt" 2>&1 || rc=$?
+            check "$t --help through tini + entry point + run.sh: exit status" "$rc" 0
+            check "$t --help text" "$(grep -q -- '--model' "$T/help.txt" && echo "has --model" || echo none)" "has --model"
+            term_case "$img" "$t tini"
+            check "$t PID 1 is tini" "$TERM_P1" tini
+            check "$t server is not PID 1" "$([ -n "$TERM_SP" ] && [ "$TERM_SP" != 1 ] && echo yes || echo no)" yes
+            check "$t docker stop: SIGTERM reached the server" "$TERM_SEEN" 1
+            check "$t docker stop: exit status" "$TERM_RC" 0
+            check "$t docker stop: within 10 s" "$([ "$TERM_MS" -lt 10000 ] && echo yes || echo "no ($TERM_MS ms)")" yes
+            abort_case "$img" "$t tini, QE_CORE_DUMP=1" 1 --ulimit core=-1
+            check "$t abort: exit status" "$ABORT_RC" 134
+            check "$t abort, QE_CORE_DUMP=1: core written" "$([ "$ABORT_CORES" -ge 1 ] && echo yes || echo no)" yes
+            abort_case "$img" "$t tini, QE_CORE_DUMP unset" 0 --ulimit core=-1
+            check "$t abort, QE_CORE_DUMP=0: exit status" "$ABORT_RC" 134
+            check "$t abort, QE_CORE_DUMP=0: no core" "$ABORT_CORES" 0
+            abort_case "$img" "$t tini, QE_CORE_DUMP=1, Docker's default core limit" 1
+            # before: the entry point as PID 1 (the image before tini); not checked
+            term_case "$img" "$t before (entry point as PID 1)" --entrypoint /usr/local/bin/qengine-entrypoint
+            abort_case "$img" "$t before (entry point as PID 1), QE_CORE_DUMP=1" 1 --ulimit core=-1 \
+              --entrypoint /usr/local/bin/qengine-entrypoint
+          done
+          echo "init checks: $((n - fails)) of $n passed"
+          [ "$fails" -eq 0 ]
+
+      - name: Push
+        if: steps.meta.outputs.push == 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          IMG: ${{ steps.meta.outputs.image }}
+          MOVE: ${{ steps.meta.outputs.move }}
+          GH_ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+          docker push "$IMG:$V"
+          docker push "$IMG:$V-vision"
+          if [ "$MOVE" = true ]; then
+            docker tag "$IMG:$V" "$IMG:latest" && docker push "$IMG:latest"
+            docker tag "$IMG:$V-vision" "$IMG:vision" && docker push "$IMG:vision"
+          else
+            echo "latest / vision not moved (pre-release, or not a release tag)"
+          fi
+          for t in "$V" "$V-vision" $([ "$MOVE" = true ] && echo latest vision); do
+            echo "$IMG:$t $(docker buildx imagetools inspect "$IMG:$t" --format '{{ .Manifest.Digest }}')"
+          done
+          docker logout ghcr.io

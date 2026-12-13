@@ -22,6 +22,33 @@ namespace flash {
 
 constexpr size_t DREC_BYTES = (2 * 128 + 2) * 4;  // a recurrence input row (k, v, beta, decay): DREC floats, flash_kernels.cuh
 
+int Worker::corpus_head() {
+    if (!cn_d_ || ccap_ <= 0) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int w[2] = {0, 0};
+    if (cudaMemcpy(w, cn_d_, sizeof w, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return 0; }
+    const int v = std::max(w[0], w[1]);
+    return v < 0 ? 0 : (v > ccap_ ? ccap_ : v);
+}
+
+unsigned long long Worker::batch_corpus_picks() {
+    if (!blkccnt_) return 0ull;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    unsigned long long v = 0ull;
+    CUDA_CHECK(cudaMemcpyAsync(&v, blkccnt_, sizeof v, cudaMemcpyDeviceToHost, st_));
+    if (cudaStreamSynchronize(st_) != cudaSuccess) { cudaGetLastError(); return 0ull; }
+    return v;
+}
+
+int Worker::batch_picks() {
+    if (!blkcnt_) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int v = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&v, blkcnt_, sizeof v, cudaMemcpyDeviceToHost, st_));
+    if (cudaStreamSynchronize(st_) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return v;
+}
+
 int Worker::kv_rows(int ntok) const {
     if (ntok <= 0) return 0;
     const int full = ntok / p_.period, rem = ntok % p_.period - p_.own0;
@@ -137,7 +164,7 @@ void Worker::park_restore(int s, bool pen, const std::vector<char>& in) {
 // FLASH_MAX_SEQS slots (default 16, at most kMaxSlots; a pipeline stage: Plan::max_seqs when set), each with its own state storage; the
 // workspace (alloc_state) holds the bound one
 void Worker::alloc_slots() {
-    int ns = p_.max_seqs > 0 ? p_.max_seqs : env_int("FLASH_MAX_SEQS", 16);
+    int ns = p_.max_seqs > 0 ? p_.max_seqs : max_seqs_env();
     if (ns > kMaxSlots || ns < 1) {  // (a batched step holds at most MAXM segments: a larger value used to be cut silently)
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
@@ -161,6 +188,23 @@ void Worker::alloc_slots() {
     lp_slot_.assign(ns, 0);
     lp_host_.assign(ns, nullptr);
     mask_d_ = (unsigned*)dalloc((size_t)MASK_ROWS * MASK_WORDS * 4);
+    // [q4-grammar-batch] (review M1) the mask rows of constrained segments in a batched step, at start-up (counted, never
+    // a cudaMalloc while serving): the last stage's head applies them (TP: every rank)
+    if (p_.last()) mpool_d_ = (unsigned*)dalloc((size_t)MAXM * MASK_WORDS * 4);
+    if (p_.last()) {  // [q4-stop-ahead] / [q4-logprobs-batch] (small: ~37 KB pinned, ~20 KB device per card)
+        CUDA_CHECK(cudaHostAlloc((void**)&drh_, (size_t)ns * (MAXM + 1) * 4, cudaHostAllocPortable));
+        lpc_d_ = (float*)dalloc((size_t)MAXM * LP_K * 2 * 4);
+        lps_d_ = (double*)dalloc((size_t)MAXM * LP_PARTS * 2 * 8);
+        CUDA_CHECK(cudaHostAlloc((void**)&lpc_h_, (size_t)MAXM * LP_K * 2 * 4, cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc((void**)&lps_h_, (size_t)MAXM * LP_PARTS * 2 * 8, cudaHostAllocPortable));
+        lpx_d_ = (float*)dalloc((size_t)MAXM * LP_K * 4);
+        CUDA_CHECK(cudaHostAlloc((void**)&lpx_h_, (size_t)MAXM * LP_K * 4, cudaHostAllocPortable));
+        if (env_int("FLASH_LP_CHECK", 0)) lpdbg_d_ = (float*)dalloc((size_t)MAXM * (p_.voc1 - p_.voc0) * 4);
+    }
+    lpst_c_.assign(ns, {});
+    lpst_s_.assign(ns, {});
+    lpst_x_.assign(ns, {});
+    lpst_n_.assign(ns, 0);
     ban_d_ = (int*)dalloc((size_t)ns * BAN_W * 4);
     CUDA_CHECK(cudaMemset(ban_d_, 0, (size_t)ns * BAN_W * 4));
     bcur_d_ = (int*)dalloc(4);
@@ -183,6 +227,12 @@ void Worker::alloc_slots() {
     // [qfn-bdec-lend] one block per slot (its pieces carved at 256-byte alignment): a slot without a conversation lends
     // the block to the expert cache (ec_init / ss_release), taken back zeroed on its first touch (ss_claim)
     ss_regs_.assign(ns, {nullptr, 0});
+    // [dyn-slots-r3] lazy slot memory (flash::slot_lazy_planned): blocks 1..M-1 are reserved address space (one chunk each, the
+    // block rounded up to the VMM granularity) and backed on their slot's first use (ss_map); slot 0 is allocated as before
+    ss_vr_.clear();  // ([dyn-slots-r3fix] review L3: Range is move-only)
+    ss_vr_.resize(ns);
+    ss_lazy_ = flash::slot_lazy_flag().load() && flash::slot_lazy_planned({dev_}, p_.pp(), ns);
+    ss_mapped_ = ~0ull;
     for (int s = 0; s < ns; s++) {
         SlotState& q = slots_[s];
         for (int pass = 0; pass < 2; pass++) {
@@ -206,8 +256,13 @@ void Worker::alloc_slots() {
                 q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
             }
             if (!pass && off) {
-                ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
-                lend_own_.push_back({(uintptr_t)ss_regs_[s].first, 0});
+                if (ss_lazy_ && s > 0 && ss_vr_[s].reserve(dev_, off, off + ((size_t)2 << 20), "slot state block")) {
+                    ss_regs_[s] = {ss_vr_[s].base, off};  // (no memory yet: ss_map zeroes it when it maps)
+                    ss_mapped_ &= ~(1ull << s);
+                } else {
+                    ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
+                    lend_own_.push_back({(uintptr_t)ss_regs_[s].first, 0});
+                }
             }
         }
     }
@@ -276,7 +331,7 @@ void Worker::alloc_slots() {
     CUDA_CHECK(cudaHostAlloc((void**)&bem_h_, (size_t)MAXM * (MAXM + 2) * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(bem_h_, 0, (size_t)MAXM * (MAXM + 2) * 4);
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&bem_, bem_h_, 0));
-    blk_ = env_int("FLASH_BATCH_LOOKUP", 1) && !p_.pp();  // (pipeline stages: lookup drafts not wired yet)
+    blk_ = env_int("FLASH_BATCH_LOOKUP", 1) && (!p_.pp() || env_int("FLASH_PP_LOOKUP", 0));
     blk_min_ = env_int("FLASH_BATCH_LK_MIN", blk_min_);
     // [q35-lookup] a match of >= FLASH_BLK_HI tokens gives the segment up to FLASH_BLK_LMAX lookup drafts (more rows than
     // the others) in its next batched step; 0: off (every segment k + 1 rows, as before)
@@ -289,7 +344,7 @@ void Worker::alloc_slots() {
     blk_hi_ = env_int("FLASH_BLK_HI", 0);
     blk_lmax_ = std::clamp(env_int("FLASH_BLK_LMAX", 16), 0, MAXP - 1);
 #endif
-    if (blk_ && ns > 1) {
+    if (blk_ && (ns > 1 || p_.pp())) {
         hdb_ = (int*)dalloc((size_t)ns * ((size_t)max_ctx_ + 64) * 4);
         hnb_ = (int*)dalloc((size_t)ns * 4);
         CUDA_CHECK(cudaMemset(hnb_, 0, (size_t)ns * 4));
@@ -300,9 +355,12 @@ void Worker::alloc_slots() {
     } else {
         blk_ = false;
     }
+    int nlazy = 0;
+    for (int s = 0; s < ns; s++) nlazy += !ss_backed(s);
     if (ns > 1 && p_.rank == 0)
         fprintf(stderr, "[flash] %d sequence slots: %.0f MB of recurrent state per extra slot and card (lent to the expert cache while "
-                "the slot holds no conversation%s)\n", ns, ss_regs_[0].second / 1e6, env_int("FLASH_SS_LEND", 1) ? "" : ": off, FLASH_SS_LEND=0");
+                "the slot holds no conversation%s)%s\n", ns, ss_regs_[0].second / 1e6, env_int("FLASH_SS_LEND", 1) ? "" : ": off, FLASH_SS_LEND=0",
+                nlazy ? "; lazy: only reserved until a slot is first used (FLASH_SLOT_LAZY=0: all allocated now)" : "");
 }
 
 void Worker::bind_slot(int s, int base) {
@@ -736,8 +794,20 @@ done:
     return true;
 }
 
-void Worker::reset_slot(int s) {
+void Worker::reset_slot(int s, bool keep_lent) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    // [dyn-slots-r3] an unbacked lazy block holds no state (ss_map zeroes it when its slot is first used): nothing to reset, and
+    // backing it here (qe_reset walks every slot) would take VRAM for a slot nobody uses, or stop the process when none is left
+    if (!ss_backed(s) && s < (int)ss_vr_.size()) {
+        if (s != cur_slot_) sprev_[s] = 0;
+        return;
+    }
+    // [dyn-slots-r3fix] (review L7) qe_reset: a block lent now (released and its cache slots live: every piece of the slot's state
+    // is in it, and its first use claims and zeroes it, ss_claim) keeps its cached groups, the seeded ones included
+    if (keep_lent && ss_on_ && s != cur_slot_ && s < 64 && ((ss_want_.load() & ss_taken_) >> s & 1ull)) {
+        sprev_[s] = 0;
+        return;
+    }
     ss_claim(s);
     std::vector<Piece> ps;
     pieces_of(slots_.at(s), true, ps);

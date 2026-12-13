@@ -44,6 +44,8 @@ replies, thinking off; prefill of an 11.5K-token prompt; a 53K-token needle; the
   3 cards and about 8 GB on 2 cards at a 65K context (about 10 GB at 262K); when the requested context does not fit,
   it starts with the largest that does and says so (`--max-ctx` sets it, `FLASH_MAX_SEQS` fewer slots leave room for
   more). Below the minimum it stops with a message naming what to change.
+- Qwen4-35B-A3B runs on one 8, 12 or 16 GB card in small-VRAM mode (automatic; dense part, state and KV on the card,
+  routed experts in host RAM with the hot ones cached): see the [model page](models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card).
 - 27B needs its weights on the cards: about 5 GB per card on 3 cards and 7.2 GB on 2, plus buffers, the conversation
   slots' state (110 MB per slot and card on 3 cards, about 200 MB on 2) and the KV cache. On a small card it starts
   with fewer slots and a smaller VRAM reserve (logged; `QE_MAX_SEQS`, `QE_RESERVE_GB` set them) so the KV cache holds
@@ -191,7 +193,11 @@ confirmed Flash-Next's long-context recall there: needles found up to 240,664 to
 on 1.3.5.7 and 813,180 on 1.3.5.9 (one ladder rung lower), the same level as on 3 cards. More reports from 4-card machines are welcome.
 
 **Since 1.3.5.4 (experimental):** on exactly 4 equal cards, `auto` picks `tp` when peer access between all of them passes the data check
-at start and `tp` fits the free VRAM; otherwise it picks `pp`. With 5 or more cards it is always `pp`. If `tp` can't start
+at start and `tp` fits the free VRAM; otherwise it picks `pp`. With 5 or more cards it is always `pp`. Tensor parallel stops at 4
+ranks by design, not for lack of test hardware: the attention and DeltaNet head counts split evenly over 2, 3 or 4 cards
+(not over 5 to 7), the exchange buffers and the indexer's key selection hold 4 ranks, and every extra rank adds a peer
+to each per-layer exchange. For 5 or more cards use `FLASH_PAR=pp` (the default there) or, where the cards pair up on
+P2P, `FLASH_PAR=pptp` with TP groups of 2 or 3. If `tp` can't start
 (out of device or host memory during the load, or a CUDA error or a stall in the check), the server restarts itself in
 `pp` and says so in the log, at the cost of the partial load. On a card whose free VRAM is badly fragmented, a `tp` that did
 load can still stop later on a request: use `FLASH_PAR=pp` there. This rule rests on one user's measurements on one rig
@@ -274,7 +280,7 @@ message naming the shortfall, before it pins anything.
 | part | host RAM |
 |---|---|
 | host-resident experts (what VRAM cannot hold) | about 12 GB (3 cards), about 31 GB (2 cards) |
-| n-gram embedding table (INT8, pinned) | 51.8 GB |
+| n-gram embedding table (INT8, pinned) | 51.8 GB (39.0 GB with `FLASH_NGRAM=q6`) |
 | conversation archive (`FLASH_KV_ARCHIVE_GB`) | 48 GB, filled as conversations leave VRAM |
 | pinned system prompts (`FLASH_PREFIX_GB`) | 8 GB, as agent kinds appear |
 | server process (Python, vision encoder, CUDA) | about 5 GB |
@@ -342,6 +348,11 @@ a conversation that leaves its slot is prefilled again on its next turn. This ho
 in host RAM holds only the conversations in the slots, it does not replace the archive. `QE_HOST_BASE_GB` (6) changes the share counted for the
 server process.
 
+**Replicas (Qwen4 `--replicas N`).** Each replica plans 1/N of the machine (the reserve and the shared n-gram table
+counted once) and gets 1/N of the default archive and pinned prompts: 24 + 4 GB each with two replicas. A
+`FLASH_KV_ARCHIVE_GB` / `FLASH_PREFIX_GB` you set applies to each replica as typed (`FLASH_KV_ARCHIVE_GB=24` with two
+replicas takes 48 GB in total).
+
 **Keeping RAM free for other programs: two settings, used at different times.**
 
 | setting | when it acts | what it does | raise it when |
@@ -372,5 +383,7 @@ kernel's OOM killer gets, and it would end the server.
 
 ## Operating system
 
-Linux only (developed on Fedora 44). **Windows, including Docker Desktop / WSL2, is untested**: WSL2 has no GPU P2P
-and limits pinned host memory, which the archive and Flash-Next's host-resident parts rely on.
+Linux (developed on Fedora 44) and 64-bit Windows. On Windows the installer ([Windows](windows.md)) covers
+Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
+Inkling-2-Mini are Linux only. **Docker Desktop / WSL2 is untested**: WSL2 has no GPU P2P and limits pinned host
+memory, which the archive and Flash-Next's host-resident parts rely on.

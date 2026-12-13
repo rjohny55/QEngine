@@ -27,10 +27,14 @@ Routing (one decision per request, the event loop's thread, no locks):
 import asyncio
 import collections
 import ctypes
-import fcntl
+import sys
+IS_WIN = sys.platform == "win32"  # [win] workers on localhost TCP ports, no memfd / fcntl / prctl
+if not IS_WIN:
+    import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -43,7 +47,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from qe_env import env_float, env_int, env_str
+from qe_env import env_float, env_int, env_str, ready_line
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 STICKY_CHARS = env_int("QE_REPLICA_STICKY_CHARS", 4000)
@@ -57,6 +61,9 @@ LOG_ROUTES = env_int("QE_REPLICA_LOG", 0)
 OWN = {"--replicas": True, "--devices": True, "--port": True, "--host": True, "--metrics-port": True,
        "--log-file": True, "--stats-file": True, "--disk-cache": True, "--uds": True}
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
+# [i127-vision-oom] a request with an image part (OpenAI image_url / input_image, Anthropic image): routed only to replicas
+# whose vision encoder works (their /health "vision"), while at least one does
+IMAGE_PART = re.compile(rb'"type"\s*:\s*"(?:image_url|input_image|image)"')
 
 
 def _canon(x):
@@ -125,10 +132,37 @@ def _exiting(pid):
         return False
 
 
-def ngram_memfd(model):
-    """(fd, path, size) of a memfd for a byte copy of the model's INT8 n-gram file, its pages reserved now
-    (posix_fallocate); None when there is no such file or no room (then each worker pins its own copy, as before)."""
-    path = os.path.join(model, "ngram_int8.safetensors")
+# [pr56-ngram-q6] the quantized n-gram tables a model directory may hold, in the engine's pick order when FLASH_NGRAM is
+# unset (src/flash/ngram_fmt.h ngram_fmt_env; ngram_int8.safetensors holds the INT8 table)
+NGRAM_FILES = (("int8", "ngram_int8.safetensors"), ("q6", "ngram_q6.safetensors"), ("q5", "ngram_q5.safetensors"),
+               ("q4g32", "ngram_q4g32.safetensors"))
+
+
+def ngram_file(model, want=None):
+    """The quantized n-gram file the engine will pin for FLASH_NGRAM=want (None / '': unset), by the engine's rule: a
+    named format's file, else the first present of int8, q6, q5, q4g32. None: BF16, an unknown value (the engine
+    refuses it at start) or no such file."""
+    files = dict(NGRAM_FILES)
+    if want:
+        names = [files[want]] if want in files else []
+    else:
+        names = [f for _, f in NGRAM_FILES]
+    for n in names:
+        path = os.path.join(model, n)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def ngram_memfd(model, want=None):
+    """(fd, path, size) of a memfd for a byte copy of the n-gram file the engine will pin (ngram_file: the same pick as
+    the engine, so the workers accept the copy), its pages reserved now (posix_fallocate); None when there is no such
+    file or no room (then each worker pins its own copy, as before)."""
+    if IS_WIN:  # [win] no memfd: each worker pins its own copy (2 x 20.8 GB is fine on a large host)
+        return None
+    path = ngram_file(model, want)
+    if path is None:
+        return None
     try:
         size = os.stat(path).st_size
     except OSError:
@@ -208,12 +242,21 @@ class Router:
         if len(set(self.cards)) < n:
             sys.exit(f"--replicas {n}: two replicas would share a card ({', '.join(self.cards)})")
         # (review L16: a private directory; an existing one must be ours and not open to others)
-        self.rundir = os.path.join(env_str("XDG_RUNTIME_DIR") or "/tmp", f"qengine-replicas-{os.getpid()}")
-        os.makedirs(self.rundir, mode=0o700, exist_ok=True)
-        st = os.lstat(self.rundir)
-        if st.st_uid != os.getuid() or (st.st_mode & 0o077) or not os.path.isdir(self.rundir) or os.path.islink(self.rundir):
-            sys.exit(f"--replicas: {self.rundir} exists and is not a private directory of this user")
-        self.socks = [os.path.join(self.rundir, f"r{i}.sock") for i in range(n)]
+        if IS_WIN:  # [win] each worker serves on a free localhost TCP port ("tcp:<port>" in --uds)
+            import socket
+            self.rundir = None
+            self.socks = []
+            for _ in range(n):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as so:
+                    so.bind(("127.0.0.1", 0))
+                    self.socks.append(f"tcp:{so.getsockname()[1]}")
+        else:
+            self.rundir = os.path.join(env_str("XDG_RUNTIME_DIR") or "/tmp", f"qengine-replicas-{os.getpid()}")
+            os.makedirs(self.rundir, mode=0o700, exist_ok=True)
+            st = os.lstat(self.rundir)
+            if st.st_uid != os.getuid() or (st.st_mode & 0o077) or not os.path.isdir(self.rundir) or os.path.islink(self.rundir):
+                sys.exit(f"--replicas: {self.rundir} exists and is not a private directory of this user")
+            self.socks = [os.path.join(self.rundir, f"r{i}.sock") for i in range(n)]
         self.ngfd = None
         self.procs = [None] * n
         self.up = [False] * n
@@ -231,10 +274,11 @@ class Router:
         self.restarts = [0] * n
         self.signaled = set()
         self.up_since = [0.0] * n
+        self.vision_ok = [True] * n  # [i127-vision-oom] the worker's /health "vision" is not "broken"
 
     # ---- workers
     def spawn(self):
-        ng = ngram_memfd(self.args.model)
+        ng = ngram_memfd(self.args.model, (getattr(self.args, "env0", None) or os.environ).get("FLASH_NGRAM"))
         if ng is not None:
             self.ngfd = ng[0]
             threading.Thread(target=fill_memfd, args=ng, daemon=True).start()
@@ -250,19 +294,21 @@ class Router:
         env.pop("FLASH_NGRAM_FD", None)
         if self.ngfd is not None:
             env["FLASH_NGRAM_FD"] = str(self.ngfd)
-        # review M14: each worker plans 1/N of the host (reserve and the shared table once) and 1/N of the archive /
-        # prefix budgets, defaults and user values alike (flash_capi.cpp QE_REPLICA_SHARE)
+        # review M14: each worker plans 1/N of the host (reserve and the shared table once) and 1/N of the default archive /
+        # prefix budgets; a user's FLASH_KV_ARCHIVE_GB / FLASH_PREFIX_GB is per replica (issue #72; flash_capi.cpp QE_REPLICA_SHARE)
         env["QE_REPLICA_SHARE"] = str(self.n)
         if env_str("QE_SCHED_TRACE"):
             env["QE_SCHED_TRACE"] = env_str("QE_SCHED_TRACE") + f".r{i}"
         try:
-            os.unlink(self.socks[i])
+            if not IS_WIN:
+                os.unlink(self.socks[i])
         except OSError:
             pass
         cmd = [sys.executable, os.path.join(ROOT, "server", "app.py")] + worker_argv(sys.argv[1:], i, self.socks[i], self.args, self.n)
-        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ROOT,
-                             pass_fds=(self.ngfd,) if self.ngfd is not None else ())
+        kw = {} if IS_WIN else {"pass_fds": (self.ngfd,) if self.ngfd is not None else ()}  # [win] (no pass_fds)
+        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ROOT, **kw)
         self.misses[i] = 0
+        self.vision_ok[i] = True  # (a new process: a new encoder; its /health says otherwise if it is not)
         self.procs[i] = p
         threading.Thread(target=self._pipe, args=(i, p), daemon=True).start()
         print(f"[replica] r{i}: GPU {self.cards[i]}, pid {p.pid}, socket {self.socks[i]}", flush=True)
@@ -338,7 +384,10 @@ class Router:
             if p is not None and p.poll() is None and p.pid not in self.signaled:
                 self.signaled.add(p.pid)
                 try:
-                    p.send_signal(signal.SIGTERM)
+                    if IS_WIN:  # [win] no SIGTERM delivery: TerminateProcess (the worker holds no state worth saving)
+                        p.terminate()
+                    else:
+                        p.send_signal(signal.SIGTERM)
                 except OSError:
                     pass
 
@@ -358,13 +407,14 @@ class Router:
             if p.returncode:
                 rc = p.returncode
                 self.exit_code = self.exit_code or (128 - rc if rc < 0 else rc)
-        for s in self.socks:
+        for s in ([] if IS_WIN else self.socks):
             try:
                 os.unlink(s)
             except OSError:
                 pass
         try:
-            os.rmdir(self.rundir)
+            if self.rundir:
+                os.rmdir(self.rundir)
         except OSError:
             pass
 
@@ -374,8 +424,10 @@ class Router:
         its own hang monitor (its HTTP loop is stuck): out of the routing, SIGKILL, restarted (review M13)."""
         t0 = time.time()
         for i in range(self.n):
-            self.clients[i] = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=self.socks[i]),
-                                                base_url="http://replica", timeout=httpx.Timeout(None, connect=30.0),
+            tcp = self.socks[i].startswith("tcp:")  # [win] localhost TCP
+            self.clients[i] = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport() if tcp else httpx.AsyncHTTPTransport(uds=self.socks[i]),
+                                                base_url=f"http://127.0.0.1:{self.socks[i][4:]}" if tcp else "http://replica",
+                                                timeout=httpx.Timeout(None, connect=30.0),
                                                 limits=httpx.Limits(max_connections=None, max_keepalive_connections=64))
         probe_s, max_miss = env_float("QE_REPLICA_PROBE_S", 5.0), env_int("QE_REPLICA_PROBE_MISSES", 3)
         last = [0.0] * self.n
@@ -383,7 +435,13 @@ class Router:
         async def probe(i):
             try:
                 r = await self.clients[i].get("/health", timeout=probe_s)
-                return r.status_code == 200
+                if r.status_code != 200:
+                    return False
+                try:
+                    self.set_vision(i, r.json().get("vision") != "broken", r.json().get("error"))
+                except Exception:
+                    pass
+                return True
             except Exception:
                 return False
 
@@ -410,13 +468,42 @@ class Router:
                 self.ready = True
                 print(f"[replica] {self.n} replicas serving (GPUs {', '.join(self.cards)}) after {time.time() - t0:.0f} s; "
                       f"n-gram table {'shared' if self.ngfd is not None else 'per replica'}", flush=True)
+                await self.print_ready()
             await asyncio.sleep(0.5)
 
+    async def print_ready(self):
+        """[ready-line] the server's uniform ready line (qe_env.ready_line), once every replica serves and the router's
+        port listens: context and KV place of the first replica, seats summed over the replicas (as /v1/models)."""
+        for _ in range(600):  # (the router binds long before the engines load; bounded wait all the same)
+            srv = getattr(self, "server", None)
+            if srv is not None and srv.started:
+                break
+            await asyncio.sleep(0.1)
+        ms = []
+        for i in range(self.n):
+            try:
+                ms.append((await self.clients[i].get("/v1/models", timeout=10.0)).json()["data"][0])
+            except Exception:
+                pass
+        if not ms:
+            return
+        print(ready_line(self.args.served_name, ms[0].get("max_model_len"), sum(m.get("max_num_seqs") or 0 for m in ms),
+                         ms[0].get("kv_cache") == "ram", self.args.host, self.args.port), flush=True)
+
+    def set_vision(self, i, ok, why=None):
+        """[i127-vision-oom] a worker's vision encoder broke (its /health) or works again: image requests avoid it meanwhile"""
+        if ok != self.vision_ok[i]:
+            self.vision_ok[i] = ok
+            print(f"[replica] r{i}: vision encoder " + ("works again: image requests go there again" if ok else
+                  f"broken ({why}): image requests go to the other replicas while it is"), flush=True)
+
     # ---- routing
-    def route(self, chain):
+    def route(self, chain, image=False):
         alive = [r for r in range(self.n) if self.up[r]]
         if not alive:
             return None, "down"
+        if image:  # [i127-vision-oom] (every encoder broken: the request goes as usual and gets the replica's 503)
+            alive = [r for r in alive if self.vision_ok[r]] or alive
         match = [0] * self.n
         for h, c in chain:
             d = self.keys.get(h)
@@ -454,7 +541,7 @@ class Router:
     def status(self):
         return {"replicas": self.n, "gpus": self.cards, "up": self.up, "in_flight": self.load, "served": self.served,
                 "new_conversations": self.newconv, "sticky": self.sticky, "moves": self.moves, "keys": len(self.keys),
-                "restarts": self.restarts}
+                "restarts": self.restarts, "vision_ok": self.vision_ok}
 
 
 def build_router_app(rt: Router):
@@ -470,10 +557,12 @@ def build_router_app(rt: Router):
 
     @app.get("/health")
     async def health():
-        if rt.ready and all(rt.up):
+        vdown = [i for i in range(rt.n) if rt.up[i] and not rt.vision_ok[i]]  # [i127-vision-oom]
+        if rt.ready and all(rt.up) and not vdown:
             return {"status": "ok", "replicas": sum(rt.up)}
         if rt.ready and any(rt.up):  # (review M15: still serving, but say so)
-            return {"status": "degraded", "replicas": sum(rt.up), "of": rt.n, "down": [i for i in range(rt.n) if not rt.up[i]]}
+            return {"status": "degraded", "replicas": sum(rt.up), "of": rt.n, "down": [i for i in range(rt.n) if not rt.up[i]],
+                    "vision_down": vdown}
         return JSONResponse({"status": "loading" if not rt.ready else "down"}, status_code=503)
 
     @app.get("/replicas")
@@ -547,7 +636,7 @@ def build_router_app(rt: Router):
                      else await asyncio.to_thread(lambda: prefix_chain(json.loads(body))))
         except Exception:
             chain = []  # (the replica answers the bad request)
-        r, why = rt.route(chain)
+        r, why = rt.route(chain, image=IMAGE_PART.search(body) is not None)
         if r is None:
             return JSONResponse({"error": {"message": "no replica is serving", "type": "server_error"}}, status_code=503)
         if LOG_ROUTES or why.startswith("move"):
@@ -567,6 +656,8 @@ def build_router_app(rt: Router):
     async def count_tokens(req: Request):
         body = await req.body()
         alive = [x for x in range(rt.n) if rt.up[x]] or [0]
+        if IMAGE_PART.search(body):  # [i127-vision-oom] (image tokens are counted by the encoder)
+            alive = [x for x in alive if rt.vision_ok[x]] or alive
         return await proxy(req, min(alive, key=lambda x: rt.load[x]), body, "/v1/messages/count_tokens")
 
     async def summed(req: Request, path):  # review L14: what the server serves as a whole
@@ -611,6 +702,19 @@ def build_router_app(rt: Router):
 
 def _pdeathsig():
     """In a worker: end with SIGTERM when the router dies (no orphaned engine holding a card)."""
+    if IS_WIN:  # [win] a thread waits on the router's process handle and ends this worker with it
+        par = env_str("QE_REPLICA_PARENT")
+        if not par:
+            return
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x00100000, False, int(par))  # SYNCHRONIZE
+        if not h:
+            os._exit(1)
+        def wait():
+            k32.WaitForSingleObject(ctypes.c_void_p(h), 0xFFFFFFFF)
+            os._exit(1)
+        threading.Thread(target=wait, daemon=True).start()
+        return
     try:
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
     except Exception:

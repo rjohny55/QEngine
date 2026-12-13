@@ -5816,6 +5816,13 @@ def main():
             path = lsa_map.resolve("auto", args.model)
             if path:
                 set_env("QE_LSA", path)  # (a fetch thread may still run: ENV_LOCK, review FX11-L1)
+    if getattr(args.profile, "q35", False):
+        from neith_rank import prepare
+        # Keep the temporary file alive across native loads and in-process retries.
+        args._rank_dir = prepare(args.model, os.getenv("NEITH_QWEN4_VOCAB", "auto"))
+        set_env("QE_Q35_RANK_FILE", os.path.join(args._rank_dir.name, "token_rank.bin") if args._rank_dir else "")
+        if args._rank_dir:
+            print("[neith] Qwen4 Russian draft vocabulary, 18519 Cyrillic tokens in 65536 rows", flush=True)
     try:  # kill -USR1 <pid>: Python stacks of every thread (the native ones: gdb -p <pid>)
         faulthandler.register(signal.SIGUSR1, all_threads=True, chain=False)
     except Exception:

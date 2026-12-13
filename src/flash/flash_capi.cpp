@@ -5324,7 +5324,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     if (e->ng <= kMaxTp && par != flash_pp::Par::PP) e->plans = make_plan(e->ng, wts);
     std::vector<int> draft_ids;
-    if (FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb")) {
+    std::string draft_path = model + "/token_rank.bin";
+#ifdef QE_Q35
+    if (const char* path = env_str("QE_Q35_RANK_FILE"); path && *path) draft_path = path;
+#endif
+    if (FILE* f = fopen(draft_path.c_str(), "rb")) {
         draft_ids.resize(65536);
         draft_ids.resize(fread(draft_ids.data(), 4, 65536, f));
         fclose(f);

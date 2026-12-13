@@ -4842,7 +4842,7 @@ def build_app(gen: Generator, args):
                         "id": rid, "object": "chat.completion.chunk", "created": created,
                         "model": model_name, "choices": [], "usage": usage(stats),
                     }
-                    if final and dsv4:
+                    if final:
                         event["timings"] = timings(stats)
                     return "data: " + json.dumps(event) + "\n\n"
 

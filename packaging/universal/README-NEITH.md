@@ -1,4 +1,4 @@
-# QEngine 2.7.3-neith.2 Universal
+# QEngine 2.7.3-neith.3 Universal
 
 Linux x86_64, Python 3.12, CUDA 13-compatible NVIDIA driver. Use a fresh directory. Install the system CUDA 13 libraries required by your model, including cuBLAS and cuBLASLt. Weights are separate. The package is for local checkpoints. The optional Hugging Face Xet transfer client is excluded.
 
@@ -23,3 +23,6 @@ Set FLASH_DFLASH_MODEL to a compatible local drafter file for DFlash2. The SM75 
 NEITH_QWEN4_VOCAB defaults to auto. With the verified Qwen4 tokenizer and ranking, the server generates a temporary draft ranking with 18519 Cyrillic tokens in the first 65536 rows. It preserves the first 32768 positions and leaves weights and tokenizer files untouched. Unknown files keep the original ranking. Use stock to disable or ru to require a verified Russian profile.
 
 The optional compatibility runtime for older SM75 weights is under legacy-qwen4. The new ranking applies to the main Qwen4 server only.
+
+### neith.3
+On two SM75 devices Muse uses `GLIMMER_TOGETHER=1,gain=4` by default. An explicit environment value takes precedence. Other models and single-card defaults are unchanged. The SM75 attention patch synchronizes warp lanes before the tile-ready signal. The bundled measurements.json describes earlier baseline tests.

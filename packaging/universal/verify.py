@@ -2,7 +2,7 @@ import os,sys,ctypes,json,subprocess,tempfile,hashlib
 from pathlib import Path
 root=Path.cwd()
 manifest=json.loads(Path('manifest.json').read_text())
-assert Path('VERSION').read_text().strip()==manifest['version']=='2.7.3-neith.2'
+assert Path('VERSION').read_text().strip()==manifest['version']=='2.7.3-neith.3'
 for name,h in manifest['libraries'].items():
  p=root/name
  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==h
@@ -22,3 +22,19 @@ for model,lib,archs in [('qwen3_5','qengine',[75,80,86]),('qwen4_exp','qflash',[
    r=subprocess.run(['sh','launch.sh','--model',d,'--check-engine'],capture_output=True,env=dict(os.environ,QE_SM=str(sm),PYTHON=sys.executable),text=True)
    assert (r.returncode==0 and f'/sm{sm}/lib{lib}.so' in r.stderr) if sm in archs else r.returncode==2,(r,sm,model)
 print('27 checks OK')
+
+from unittest.mock import patch
+import universal
+for arch, cards, engine, override, expected in [
+    ('75',2,'qglimmer',None,'1,gain=4'),
+    ('75',2,'qglimmer','1,gain=8','1,gain=8'),
+    ('75',1,'qglimmer',None,None),
+    ('86',2,'qglimmer',None,None),
+    ('75',2,'qflash_q35',None,None),
+]:
+    with patch.dict(os.environ, {'QE_ENGINE':engine, 'QE_SM':'auto'}), patch.object(universal,'device_sm',return_value=(arch,cards)):
+        os.environ.pop('GLIMMER_TOGETHER',None)
+        if override:
+            os.environ['GLIMMER_TOGETHER']=override
+        universal.main(['--check-engine'])
+        assert os.getenv('GLIMMER_TOGETHER')==expected

@@ -95,8 +95,8 @@ diff --git a/src/models/glimmer/exchange_cards.h b/src/models/glimmer/exchange_c
          else g.push_back(x);
      }
 diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kernels/attention.cuh
---- a/src/models/glimmer/kernels/attention.cuh	2026-12-30 14:36:37.862760232 +0000
-+++ b/src/models/glimmer/kernels/attention.cuh	2026-12-30 16:26:43.116832375 +0000
+--- a/src/models/glimmer/kernels/attention.cuh
++++ b/src/models/glimmer/kernels/attention.cuh
 @@ -52,14 +52,14 @@
  constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
  constexpr int A_KEEP = 4;                                    // DEC: row tiles of a block that wait for stage 3: a plan has at most so many splits a block
@@ -115,7 +115,7 @@ diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kerne
  static_assert(W_Q0 + A_W * W_QB <= W_SMEM);
  template <int F> constexpr int F_TH = A_TH<F_LOADS<F>>;      // threads and shared memory of a kernel by the format of its keys
  template <int F> constexpr int F_SMEM = KV_FORM[F].wide ? W_SMEM : A_SMEM<F_LOADS<F>>;
-@@ -67,39 +67,43 @@
+@@ -67,39 +67,47 @@
  
  #ifndef GL_ON_HOST
  DI void mma_u8(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -129,12 +129,13 @@ diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kerne
  DI void mma_u8_0(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const uint4& m) {
 -    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
 -        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
+-}
+-DI __half2 h2ex2(__half2 x) { uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(hu(x))); return uh(y); }
 +    c[0]=m.x; c[1]=m.y; c[2]=m.z; c[3]=m.w; asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b0));
 +    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b0));
 +    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b1));
 +    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b1));
- }
--DI __half2 h2ex2(__half2 x) { uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(hu(x))); return uh(y); }
++}
 +DI __half2 h2ex2(__half2 x) { return __floats2half2_rn(exp2f(__low2float(x)), exp2f(__high2float(x))); }
  DI float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
  DI void touch(const void* p) { uint32_t v; asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); }
@@ -156,21 +157,29 @@ diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kerne
          asm volatile("nanosleep.u32 %0;" ::"r"(A_NAP));
      }
  }
- DI void bar_arrive_flat(unsigned at) {                        // bar_arrive without a branch, for the middle of a loop
+-DI void bar_arrive_flat(unsigned at) {                        // bar_arrive without a branch, for the middle of a loop
++DI void bar_arrive_flat(unsigned at) {
++    // SM75: order accesses of all 32 lanes before the elected lane signals a reusable slot.
++    __syncwarp();
      unsigned long long z;
 -    asm volatile("{ .reg .pred p; setp.eq.u32 p, %2, 0; @p mbarrier.arrive.shared.b64 %0, [%1]; }" : "=l"(z) : "r"(at), "r"(threadIdx.x & 31) : "memory");
-+    if ((threadIdx.x & 31)==0) qe::cuda_compat::barrier_arrive(at);
- }
- DI void bar_arrive(unsigned at) {                             // of a warp, behind all its loads and stores
+-}
+-DI void bar_arrive(unsigned at) {                             // of a warp, behind all its loads and stores
 -    if ((threadIdx.x & 31) == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(at) : "memory"); }
-+    if ((threadIdx.x & 31) == 0) { unsigned long long z; qe::cuda_compat::barrier_arrive(at); }
- }
+-}
 -DI void bar_arrive_copies(unsigned at) { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(at) : "memory"); }   // of a thread, once its copies are there
++    if ((threadIdx.x & 31)==0) qe::cuda_compat::barrier_arrive(at);
++}
++DI void bar_arrive(unsigned at) {
++    // SM75: order accesses of all 32 lanes before the elected lane signals a reusable slot.
++    __syncwarp();
++    if ((threadIdx.x & 31) == 0) { unsigned long long z; qe::cuda_compat::barrier_arrive(at); }
++}
 +DI void bar_arrive_copies(unsigned at) { qe::cuda_compat::barrier_arrive(at); }   // of a thread, once its copies are there
  DI void grid_barrier(unsigned* s, int grid) {                // counts arrivals; a round = grid of them
      __threadfence();
      __syncthreads();
-@@ -238,7 +242,7 @@
+@@ -238,7 +246,7 @@
      if (tid == 0) *reinterpret_cast<uint4*>(sm + A_MQ) = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);   // start of the integer sums
      if (tid == 0)
          for (int i = 0; i < A_S; i++) {
@@ -179,16 +188,16 @@ diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kerne
              bar_init(bar + (A_S + i) * 8, A_W);
          }
      // the first entries of the work lists into L1 while the other blocks finish: behind the barrier every round trip counts
-@@ -282,7 +286,7 @@
+@@ -282,7 +290,7 @@
  #pragma unroll
          for (int i = 0; i < 3; i++)
              if (tid + i * A_TH<false> < T8_B / 16) cp16(d + i * A_TH<false> * 16, src + (tid + i * A_TH<false>) * 16);
 -        bar_arrive_copies(bar + sl * 8);
-+        __syncwarp(); bar_arrive(bar + sl * 8);
++        bar_arrive(bar + sl * 8);
          if (++ft == s->b) { fs++; if (fs < s1) ft = a.seg[fs].a; }
      };
  #pragma unroll 1
-@@ -595,7 +599,7 @@
+@@ -595,7 +603,7 @@
          if (KEYS == KEYS_REST && fr && warp < 8)              // asked for beside the parts
  #pragma unroll
              for (int i = 0; i < 2; i++) if (i < s.front) fx[i] = ld4v(fr + i * a.front_half + tid * 16), fy[i] = ld4v(fr + i * a.front_half + 4096 + g * 16);

@@ -75,6 +75,9 @@ def main(argv):
             env.setdefault(k,str(v))
         opts += ['--max-ctx','262144','--mtp-k','2','--prefill-chunk','512']
     if sm=='75' and engine=='qglimmer':
+        if count == 2:
+            mode = env.setdefault("GLIMMER_TOGETHER", "1,gain=4")
+            print(f"[universal] GLIMMER_TOGETHER={mode}", file=sys.stderr, flush=True)
         if count and count>2:
             ap.error('Select one or two CMP50 GPUs with CUDA_VISIBLE_DEVICES')
         env.update(QE_MAX_SEQS='1',GLIMMER_SLOTS='1',GLIMMER_KV='8',QE_FETCH_ASSETS='0')

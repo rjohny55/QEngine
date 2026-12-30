@@ -327,12 +327,22 @@ void gemm_i8_cfg(const W4& w, const bf16* x, int ldx, float* c, int ldc, int t, 
                                                           VF >= 2 && VF <= 4 && tl_out16 && !w.glu);
     }
 }
+template <int TB, int WT>
+void gemm_cfg(const W4& w, const bf16* x, int ldx, float* c, int ldc, int t, int ks, cudaStream_t st);
+
 // W8A8 GEMM of a Q8 matrix (INT8 checkpoint): gemm_i8_kernel<..., Q8> after its own pre-pass (x_to_i8_old_kernel:
 // {sx, -M sx} records). Persistent stream-K as the W4A8 kernels; the weight double buffer is 2 x 32 KB, so TB <= 64.
 // The producers' W4A8 prequantization is off for Q8 models (gemm_q8_model), the GLU epilogue writes bf16 as usual.
 template <int TB, int WT, int G>
 void gemm_q8_cfg(const W4& w, const bf16* x, int ldx, float* c, int ldc, int t, cudaStream_t st) {
     static_assert(TB <= 64, "Q8 W8A8 smem");
+    constexpr size_t smem = (size_t)STAGES * TB * (128 + 8 * (G == 128 ? 2 : 128 / G)) + 2 * kThreads * 128 + 2 * 8 * 64;
+    static_assert(smem <= 99 * 1024, "Q8 W8A8 smem");
+    static thread_local const bool fits = smem <= size_t(qe_shared_memory_limit());
+    if (!fits) {
+        gemm_cfg<TB, WT>(w, x, ldx, c, ldc, t, 1, st);
+        return;
+    }
     const int rb = (w.n + block_rows<WT>() - 1) / block_rows<WT>(), tb = (t + TB - 1) / TB;
     const int nkt = w.k / BKI;
     const SkPlan pl = sk_plan(rb * tb, nkt);
@@ -356,8 +366,6 @@ void gemm_q8_cfg(const W4& w, const bf16* x, int ldx, float* c, int ldc, int t, 
     }
     tl_prequant.x = nullptr;  // (never registered for Q8 models; a stale entry must not reach a later W4 GEMM)
     x_to_i8_old_kernel<G><<<t, 256, 0, st>>>(x, ldx, w.k, tl_xq_buf.p, tl_xqs_buf.p, tl_sk_ctr_buf.p, 1);
-    constexpr size_t smem = (size_t)STAGES * TB * (128 + 8 * (G == 128 ? 2 : 128 / G)) + 2 * kThreads * 128 + 2 * 8 * 64;
-    static_assert(smem <= 99 * 1024, "Q8 W8A8 smem");
     static thread_local bool attr = false;  // per device (thread == device)
     if (!attr) {
         CUDA_CHECK(cudaFuncSetAttribute(gemm_i8_kernel<WT, TB, G, false, true>,

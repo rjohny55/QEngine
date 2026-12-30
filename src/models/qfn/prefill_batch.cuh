@@ -562,8 +562,14 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 hc_rows(*next, Rb + (size_t)o0 * RW, injb + (size_t)o0 * HC, agq_x_, xho, nr, ps);
                 k_xh_to_x<<<64, 256, 0, ps>>>(xho, agq_x_, (size_t)nr * H / 2);
                 k_x_to_r8<<<nr, H / 16, 0, ps>>>(agq_x_, H, H, agq_r8_, agq_r8s_);
-                k_rows_q<<<dim3((nr + RQ_TB - 1) / RQ_TB, (ml->router8.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
-                    ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
+                const int tb = (nr + RQ_TB - 1) / RQ_TB;
+                const W8& router = ml->router8;
+                if (RQ_SMEM > smem_limit_)
+                    k_rows_qt<3, 2><<<dim3(tb, (router.n + 95) / 96), 256, rq_smem<3, 2>(), ps>>>(
+                        router.q, router.s, H, router.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
+                else
+                    k_rows_q<<<dim3(tb, (router.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
+                        router.q, router.s, H, router.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
                 k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr);
                 int8_t* const xq = reinterpret_cast<int8_t*>(xho);
                 k_xh_to_q<64><<<nr, H / 16, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
@@ -1240,6 +1246,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         flush_y(n);
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
+        nf_layer(li, n);
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head

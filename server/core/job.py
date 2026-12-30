@@ -3,6 +3,7 @@ logprobs), end checks."""
 import re
 import threading
 import time
+from typing import NamedTuple
 
 from content_markers import mark, unmark
 from core.detok import Detok, LpText, logprob_entry, logprob_entry_top
@@ -18,6 +19,11 @@ import formats
 from formats.dsml import DsmlParser
 from formats.qwen import Parser, call_blocks, whole_tag
 from qe_env import env_int
+
+class TokenUsageProgress(NamedTuple):
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
 
 
 def repetition_period(ids, max_period=200, min_span=600, min_reps=5):
@@ -71,6 +77,8 @@ class Job:
 
     def __init__(self, gen, ids, p, on_text, cancelled, affinity):
         self.gen, self.ids, self.p, self.on_text, self.cancelled = gen, ids, p, on_text, cancelled
+        self.continuous_usage = p.get("continuous_usage", False)
+        self.last_usage_at = 0.0
         self.affinity = affinity
         self.lp = p.get("logprobs")
         d = getattr(gen, "bias_default", None)  # (no request map: the server default, on every route)
@@ -476,6 +484,11 @@ class Job:
                 pending = pending[:i]
                 break
         self.n += len(pending)
+        if self.continuous_usage and pending:
+            now = time.monotonic()
+            if not self.last_usage_at or now - self.last_usage_at >= 0.15:
+                self.last_usage_at = now
+                self.on_text(TokenUsageProgress(len(self.ids), self.n, self.reused))
         entry = self.lp_token(pending[0]) if self.lp is not None and pending else None
         if self.lp is not None and len(pending) > 1 and getattr(self, "lp_hs", None) is not None:
             self.lp_hs.feed(pending[1:])  # (harmony: the channel tracker sees every token of the step, review srv L10)

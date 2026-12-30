@@ -18,9 +18,9 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     bool hit = false;
     for (int t = 0; t < m; t++) {
         const float x = lg[t * RROWS + e];
-        const float mx = block_max<512>(x, red);
+        const float mx = block_max<NE>(x, red);
         const float ex = __expf(x - mx);
-        const float den = block_sum<512>(ex, red);
+        const float den = block_sum<NE>(ex, red);
         const float pr = ex / den;
         bool taken = false;
         float tot = 0.f;
@@ -38,7 +38,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
             __syncthreads();
             if (e == 0) {
                 float V = bv[0]; int I = bi[0];
-                for (int w = 1; w < 16; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
+                for (int w = 1; w < NWE; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
                 wsel[t][k] = V; isel[t][k] = I;
             }
             __syncthreads();
@@ -51,7 +51,7 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
         __syncthreads();
     }
     // local groups per expert (gmap[e * 5 + g] = local index or -1); expert NE = shared (always)
-    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < 5; g++) c += gmap[ex * 5 + g] >= 0; return c; };
+    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < NGRP; g++) c += gmap[ex * NGRP + g] >= 0; return c; };
     cnt[e] = hit ? ngr(e) : 0;
     if (e == 0) cnt[NE] = ngr(NE);
     __syncthreads();
@@ -65,8 +65,8 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     __syncthreads();
     auto emit = [&](int ex, bool shared) {
         int j = pre[ex];
-        for (int g = 0; g < 5; g++) {
-            const int li = gmap[ex * 5 + g];
+        for (int g = 0; g < NGRP; g++) {
+            const int li = gmap[ex * NGRP + g];
             if (li < 0) continue;
             const char* b = groups + (size_t)li * GRP_BYTES;
             MoeJob jb;
@@ -98,7 +98,7 @@ __device__ __forceinline__ void warp_argmax(float& v, int& i) {
         if (v2 > v || (v2 == v && i2 < i)) { v = v2; i = i2; }
     }
 }
-// lg: nsplit K-slices of the router logits [nsplit][MAXM][528] (summed here)
+// lg: nsplit K-slices of the router logits [nsplit][MAXM][RROWS] (summed here)
 #ifdef ROUTE_PROF
 __device__ long long g_rprof[16];
 #define RP(k) do { __syncthreads(); if (threadIdx.x == 0) g_rprof[k] = clock64(); } while (0)
@@ -144,7 +144,7 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
         // per warp: top-10 by redux.sync max on order-preserving keys; ties -> lowest lane (= lowest index)
         unsigned key = fkey(x);
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, key);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
             const unsigned b = __ballot_sync(0xffffffffu, key == M);
             const int l = __ffs(b) - 1;
             if (lane == l) key = 0u;
@@ -163,8 +163,8 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
 #pragma unroll
                 for (int j = 0; j < RL2; j++)
                     if (lk[j] > bk || (lk[j] == bk && li[j] < bi)) { bk = lk[j]; bi = li[j]; }
-                const unsigned M = __reduce_max_sync(0xffffffffu, bk);
-                const int I = (int)__reduce_min_sync(0xffffffffu, bk == M ? (unsigned)bi : 0xffffffffu);
+                const unsigned M = qe::cuda_compat::warp_extreme<true>(bk);
+                const int I = (int)qe::cuda_compat::warp_extreme<false>(bk == M ? (unsigned)bi : 0xffffffffu);
 #pragma unroll
                 for (int j = 0; j < RL2; j++) if (lk[j] == M && li[j] == I) lk[j] = 0u;
                 const float v = kfloat(M);
@@ -244,18 +244,18 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     for (int sp = 0; sp < nsplit; sp++) x += lg[((size_t)sp * MAXM + t) * RROWS + e];
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const unsigned b = __ballot_sync(0xffffffffu, key == M);
         const int l = __ffs(b) - 1;
         if (lane == l) key = 0u;
         if (lane == 0) { ck[warp * TOPK + k] = M; ci2[warp * TOPK + k] = warp * 32 + l; }
     }
     __syncthreads();
-    if (e < 16 * TOPK) {
+    if (e < NWE * TOPK) {
         const unsigned mk = ck[e];
         const int mi = ci2[e];
         int rank = 0;
-        for (int j = 0; j < 16 * TOPK; j++) {
+        for (int j = 0; j < NWE * TOPK; j++) {
             const unsigned kj = ck[j];
             rank += kj > mk || (kj == mk && ci2[j] < mi);
         }
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     __shared__ int hitm[NE];
     __shared__ float shw[DECM];
     __shared__ int shg[NGRP];
-    __shared__ int wtot[16];
+    __shared__ int wtot[NWE];
     hitm[e] = 0;
     if (e < m) {
         float xx = 0.f;
@@ -315,7 +315,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     if (lane == 31) wtot[warp] = inc;
     __syncthreads();
     int base = 0, total = 0;
-    for (int w = 0; w < 16; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
+    for (int w = 0; w < NWE; w++) { if (w < warp) base += wtot[w]; total += wtot[w]; }
     auto emit = [&](int ex, int j, bool shared) {
         for (int g = 0; g < NGRP; g++) {
             const int li = shared ? shg[g] : gm[g];
@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(NE) k_topk_rows(const float* __restrict__ lg, 
     // smem) compared by every thread (ties: lower index) - one barrier per round
     unsigned key = fkey(x);
     for (int k = 0; k < TOPK; k++) {
-        const unsigned M = __reduce_max_sync(0xffffffffu, key);
+        const unsigned M = qe::cuda_compat::warp_extreme<true>(key);
         const int l = __ffs(__ballot_sync(0xffffffffu, key == M)) - 1;
         if (lane == 0) { ck[(k & 1) * NWE + warp] = M; ci2[(k & 1) * NWE + warp] = warp * 32 + l; }
         __syncthreads();
@@ -745,8 +745,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         float myv = 0.f, top = 0.f;
         int myi = 0;
         for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, lm);
-            const unsigned I = __reduce_min_sync(0xffffffffu, lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
+            const unsigned M = qe::cuda_compat::warp_extreme<true>(lm);
+            const unsigned I = qe::cuda_compat::warp_extreme<false>(lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
             if (k == 0) top = kfloat(M);
             if (lane == k) { myv = kfloat(M); myi = (int)I; }
             if (lane == (int)(I & 31)) {

@@ -10,8 +10,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 __device__ __forceinline__ void mma_bf(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 template <bool W8M, int NT = 4, int NW = 4>
 __global__ void __launch_bounds__(NW * 32) k_rows_gemv(const uint4* __restrict__ wq, const bf16* __restrict__ ws, int K,
@@ -109,10 +108,9 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
             const int r = i >> 4, c = i & 15, t = t0 + r;
             const bool ok = t < m;
             const unsigned sa = (unsigned)__cvta_generic_to_shared(&xs[buf][r][c * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa),
-                         "l"(x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sa, x + (size_t)(ok ? t : t0) * ldx + ck * 128 + c * 8, ok ? 16 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     float acc[NTT][4];
 #pragma unroll
@@ -129,8 +127,8 @@ __global__ void __launch_bounds__(128) k_rows_gemm(const uint4* __restrict__ wq,
 #pragma unroll
             for (int i = 0; i < 8; i++) w[i] = __ldg(wq + ((size_t)T * (K >> 4) + ck * 8 + i) * 32 + lane);
         }
-        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); asm volatile("cp.async.wait_group 1;"); }
-        else asm volatile("cp.async.wait_group 0;");
+        if (ck + 1 < nchunk) { stage(ck + 1, buf ^ 1); qe::cuda_compat::copy_wait<1>(); }
+        else qe::cuda_compat::copy_wait<0>();
         __syncthreads();
         float c[NTT][4];
 #pragma unroll

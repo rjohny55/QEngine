@@ -32,6 +32,7 @@ constexpr size_t kAttnSmem =
 
 void attention_init() {
     attention_decode_tc_init();
+    if (kAttnSmem > size_t(qe_shared_memory_limit())) return;
     CUDA_CHECK(cudaFuncSetAttribute(attn_split_kernel<8>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_split_kernel<16>,
@@ -50,7 +51,8 @@ void attention(const bf16* q, const void* kc_, const void* vc_, const AttnShape&
     int G = 0;
     for (int k = 0; k < s.nkv; k++) G = std::max(G, (s.kv_qe[k] - s.kv_qb[k]) * m);
     CHECK(G <= kMaxGroup, "attention group too large");
-    static const bool use_cuda_cores = env_int("QE_ATTN_CC", 0);
+    static const bool use_cuda_cores_env = env_int("QE_ATTN_CC", 0);
+    const bool use_cuda_cores = use_cuda_cores_env && kAttnSmem <= size_t(qe_shared_memory_limit());
     CHECK(!use_cuda_cores || s.fp8 || s.split == 0, "the CUDA-core attention has no shared-prefix path");
     const dim3 grid(s.nkv, kAttnSplits);
     for (int j = 0; j < s.nkv; j++)

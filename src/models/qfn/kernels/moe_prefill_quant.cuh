@@ -11,8 +11,7 @@ constexpr int GQ_TT = 64, GQ_KS = 128, GQ_NST = 4;
 __device__ __forceinline__ void mb_wait(unsigned bar, unsigned par) {
     uint32_t ok;
     do {
-        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                     : "=r"(ok) : "r"(bar), "r"(par) : "memory");
+        ok = qe::cuda_compat::barrier_ready(bar, par);
     } while (!ok);
 }
 // MB ([q4g-gumb]): the activation stages guarded by mbarriers at bar (full[NST]: every thread's cp.async arrives,
@@ -47,7 +46,7 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
             for (int p2 = 0; p2 < 2; p2++) {
                 const int p = 2 * st_h + p2, ps = p ^ ((st_r & 1) << 2);
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&xs[b][st_r][ps * 16]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xrow + ks * KS + p * 16));
+                qe::cuda_compat::copy_to_shared<16>(dst, xrow + ks * KS + p * 16);
             }
         }
         // the token's scales: L2 only (.cg / ld.cg), never L1. They live in the XH rows k_xh_to_q quantized in place
@@ -57,22 +56,22 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         if ((int)threadIdx.x < 8 * NTT) {
             if constexpr (SUB == 2) {
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&ss[b][threadIdx.x][0]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(srow + ks * SUB));
+                qe::cuda_compat::copy_to_shared<16>(dst, srow + ks * SUB);
             } else {
 #pragma unroll
                 for (int s = 0; s < SUB; s++) ss[b][threadIdx.x][s] = __ldcg(srow + ks * SUB + s);
             }
         }
-        if (MB) asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar + 8 * b) : "memory");
-        else asm volatile("cp.async.commit_group;");
+        if (MB) qe::cuda_compat::barrier_arrive_after_copy(bar + 8 * b);
+        else qe::cuda_compat::copy_commit();
     };
     static_assert(!MB || G == 64, "MB: the scales go by cp.async (SUB == 2)");
     if (MB) {
         __syncthreads();  // the previous job of this block is done with the buffers and barriers
         if (threadIdx.x == 0)
             for (int b = 0; b < NST; b++) {
-                asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + 8 * b), "r"(256));
-                asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + 8 * (NST + b)), "r"(8));
+                qe::cuda_compat::barrier_init(bar + 8 * b, 256);
+                qe::cuda_compat::barrier_init(bar + 8 * (NST + b), 8);
             }
         __syncthreads();
     }
@@ -146,10 +145,10 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         }
         if (MB) mb_wait(bar + 8 * b, (ks / NST) & 1);
         else {
-            asm volatile("cp.async.wait_group %0;" ::"n"(NST - 2));
+            qe::cuda_compat::copy_wait<NST - 2>();
             __syncthreads();
             if (ks + NST - 1 < NKS) stage(ks + NST - 1);
-            else asm volatile("cp.async.commit_group;");  // keep the group count in step
+            else qe::cuda_compat::copy_commit();  // keep the group count in step
         }
         uint32_t ci[WT][NTT][4];  // integer sums of the current activation group (+ M)
 #pragma unroll
@@ -232,14 +231,14 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         }
         if (MB) {
             __syncwarp();
-            if (lane == 0) asm volatile("mbarrier.arrive.shared.b64 _, [%0];" ::"r"(bar + 8 * (NST + b)) : "memory");
+            if (lane == 0) qe::cuda_compat::barrier_arrive(bar + 8 * (NST + b));
             if (ks + NST - 1 < NKS) {
                 if (ks >= 1) mb_wait(bar + 8 * (NST + (ks - 1) % NST), ((ks - 1) / NST) & 1);
                 stage(ks + NST - 1);
             }
         }
     }
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();  // the next job of this block restages the buffers
 #pragma unroll
     for (int a = 0; a < WT; a++) {
@@ -500,7 +499,7 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
         const int k = i / (R * 8), r = (i >> 3) % R, p = i & 7;
         const unsigned char* src = actb + (size_t)(pjs[k].aoff + (r < pn ? r : 0)) * GRP * 2 + p * 16;
         const unsigned dst = (unsigned)__cvta_generic_to_shared(xs + (k * DN2_TT + r) * 128 + ((p ^ (r & 7)) * 16));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src));
+        qe::cuda_compat::copy_to_shared<16>(dst, src);
     }
     for (int i = threadIdx.x; i < ngj * R; i += blockDim.x) {
         const int k = i / R, r = i % R;
@@ -508,9 +507,9 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
         const unsigned dst = (unsigned)__cvta_generic_to_shared(xsc + k * DN2_TT + r);
         // (review2 L3) the 8 scale bytes through L2 only (.cg, 16-byte slot, src-size 8: the rest zero-filled): the row was
         // fp16 activations until k_act_to_q rewrote it in place, so an L1 line of the old bytes must not serve it
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 8;" ::"r"(dst), "l"(src));
+        qe::cuda_compat::copy_to_shared<16>(dst, src, 8);
     }
-    asm volatile("cp.async.commit_group;");
+    qe::cuda_compat::copy_commit();
     // first step's weights while the activations land
     constexpr int NT = H / 16, TPW = NT / 8;  // tiles, tiles per warp
     const int nst = TPW * ngj;
@@ -542,7 +541,7 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
     uint4 wn0, wn1;
     float sn0, sn8;
     ldw(0, wn0, wn1, wn2, wn3, sn0, sn8);
-    asm volatile("cp.async.wait_group 0;");
+    qe::cuda_compat::copy_wait<0>();
     __syncthreads();
     float acc[NTT][4];
     for (int it = 0; it < nst; it++) {

@@ -780,6 +780,19 @@ class Generator:
         def shown(m, new):  # image and video parts in prompt order -> placeholders (+ their sources)
             if not isinstance(m.get("content"), list):
                 return m
+            if (self.vision is not None and getattr(self.profile, "q35", False)
+                    and not getattr(self.vision, "video", False) and any(p.get("type") == "video" for p in m["content"])):
+                from video_input import video_parts
+                parts = []
+                for part in m["content"]:
+                    if part.get("type") != "video":
+                        parts.append(part)
+                        continue
+                    try:
+                        parts.extend(video_parts({"video_url": part["_src"], "max_frames": part.get("max_frames") or 8}))
+                    except ValueError as ex:
+                        raise InputError(str(ex)) from ex
+                m = dict(m, content=parts)
             before = len(images)
             for p in m["content"]:
                 if p.get("type") == "video":

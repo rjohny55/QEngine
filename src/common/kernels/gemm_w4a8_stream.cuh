@@ -135,15 +135,14 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
             const unsigned eb = mb0 + NST * 8 + stage * 8, par = ((gx / NST) + 1) & 1;
             uint32_t ok;
             do {
-                asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                             : "=r"(ok) : "r"(eb), "r"(par) : "memory");
+                ok = qe::cuda_compat::barrier_ready(eb, par);
             } while (!ok);
         }
 #pragma unroll
         for (int i = 0; i < NXI; i++) {
             const int idx = tid + i * kThreads;
             const unsigned d = sm0 + stage * XST + (idx >> 3) * kXRow + (idx & 7) * 16;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(xg[i]), "r"(xok[i] ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(d, xg[i], xok[i] ? 16 : 0);
             xg[i] += BKI;
         }
 #pragma unroll
@@ -151,11 +150,11 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
             const int idx = tid + i * kThreads;
             if ((TB / 16) * BLK % kThreads == 0 || idx < (TB / 16) * BLK) {
                 const unsigned d = srec0 + stage * RST + idx * 16;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(rg[i]), "r"(rok[i] ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(d, rg[i], rok[i] ? 16 : 0);
             }
             rg[i] += BLK;
         }
-        asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(mb0 + stage * 8));
+        qe::cuda_compat::barrier_arrive_after_copy(mb0 + stage * 8);
         gx++;
     };
     // ---- W stream (weight-scale rows), threads wthr; ring of 4 by global stage
@@ -173,7 +172,7 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
         }
         if (wdone) return;
         const unsigned d = ssm0 + ((gw & 3) * 8 + wr) * 64 + lane * 16;
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;" ::"r"(d), "l"(sg));
+        qe::cuda_compat::copy_to_shared<16>(d, sg);
         sg += 16;
         gw++;
     };
@@ -205,8 +204,8 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
     if (tid == 0) {
         *mq_s = make_uint4(kMagicBits, kMagicBits, kMagicBits, kMagicBits);
         for (int b = 0; b < NST; b++) {
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(mb0 + b * 8), "r"(kThreads));
-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(mb0 + NST * 8 + b * 8), "r"(8));
+            qe::cuda_compat::barrier_init(mb0 + b * 8, kThreads);
+            qe::cuda_compat::barrier_init(mb0 + NST * 8 + b * 8, 8);
         }
         int* ring = reinterpret_cast<int*>(smb + (us0 - sm0));
         for (int i = 0; i < 8; i++) ring[i] = 0;
@@ -262,8 +261,7 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
                 const unsigned fb = mb0 + stage * 8, par = (gc / NST) & 1;
                 uint32_t ok;
                 do {
-                    asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                                 : "=r"(ok) : "r"(fb), "r"(par) : "memory");
+                    ok = qe::cuda_compat::barrier_ready(fb, par);
                 } while (!ok);
             }
             load_w();  // stage gc + NWB - 1 (any unit)
@@ -325,8 +323,7 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
             }
             __syncwarp();
             if (lane == 0) {
-                uint64_t st;
-                asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(st) : "r"(mb0 + NST * 8 + stage * 8) : "memory");
+                qe::cuda_compat::barrier_arrive(mb0 + NST * 8 + stage * 8);
             }
         }
         if (d.nk > 0) flush(MT - 1, cc[1], rec[1], sw);
@@ -379,6 +376,6 @@ __global__ void __launch_bounds__(kThreads, MINB) gemm_i8c_kernel(const uint4* _
             }
         }
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");  // (no copies are issued past the last unit)
+    qe::cuda_compat::copy_wait_all();  // (no copies are issued past the last unit)
 }
 

@@ -448,18 +448,28 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
         gemv_w8_rows(w, x, ldx, y, ldy, m, st);
         return;
     }
+    const bool two_stages = smem_limit_ < RQ_SMEM;
     if (!rq_attr_) {
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<4>()));
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3>()));
-        CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<2>()));
-        CUDA_CHECK(cudaDeviceGetAttribute(&rq_sms_, cudaDevAttrMultiProcessorCount, dev_));
+        if (two_stages) {
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3, 2>()));
+        } else {
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<4>()));
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<3>()));
+            CUDA_CHECK(cudaFuncSetAttribute(k_rows_qt<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)rq_smem<2>()));
+            CUDA_CHECK(cudaDeviceGetAttribute(&rq_sms_, cudaDevAttrMultiProcessorCount, dev_));
+        }
+        rq_attr_ = true;
     }
-    rq_attr_ = true;
     int8_t* xq = reinterpret_cast<int8_t*>(pfact_);
     float2* xs = reinterpret_cast<float2*>(xq + (size_t)m * w.k);
     if (!preq) {
         lend_use(xq, need, "row GEMM workspace (pfact_)");
         k_x_to_r8<<<m, w.k / 16, 0, st>>>(x, ldx, w.k, xq, xs);
+    }
+    if (two_stages) {
+        k_rows_qt<3, 2><<<dim3((m + RQ_TB - 1) / RQ_TB, (w.n + 95) / 96), 256, rq_smem<3, 2>(), st>>>(
+            w.q, w.s, w.k, w.n, xq, xs, y, ldy, m);
+        return;
     }
     // weight-block width ([fp-rq]): TA weight tiles per warp (32 TA rows per block, one block per SM). Model: waves x
     // wave time, a wave of TA-blocks ~ TA + 0.75 units (fit 5504 x 2560, 512 rows: 42.9 / 35.5 / 25.0 us per wave for
@@ -1252,6 +1262,7 @@ static std::mutex& gemm_hook_mu() { static std::mutex* m = new std::mutex; retur
 static std::map<int, std::vector<Worker*>>& gemm_hook_card() { static auto* v = new std::map<int, std::vector<Worker*>>; return *v; }
 Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p), dev_(device), max_ctx_(max_ctx), comm_(comm) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    smem_limit_ = qe_shared_memory_limit();
     gctx_ = green_ctx_for(dev_, &gsms_);  // (TP ranks sharing this card: its SM share; else null)
     if (!gctx_ && s_cp_res > 0) gpart_ = cp_green_ctx(dev_, s_cp_res);  // [q4cp-smres] (D3 C workers; gsms_ stays 0)
     mkstream(&st_, cudaStreamNonBlocking, p_.ngpu > 1 ? s_tp_st_prio : 0);  // [q4cp-prio] (TP ranks only; 0 unless D3 sets it)
@@ -1329,7 +1340,8 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     // tiles) measured slower that way and keep gemv_w8_kernel. FLASH_W8V=0: off
     if (env_int("FLASH_W8V", 0)) gemv_w8v_set(1, 1, 256, 512);  // engine 5.21 -> 5.24 ms: default off
 #endif
-    CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TA_SMEM));
+    if (TA_SMEM <= smem_limit_)
+        CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TA_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_attn_tc2<2, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)TB_SMEM));
@@ -1343,7 +1355,6 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     ctr_.epoch = (unsigned*)dalloc(4);
     comm_bind_ll_scrub(ctr_, comm_, p_.rank);
     ctr_.ready = (unsigned*)dalloc(4096 * 4);
-    CUDA_CHECK(cudaFuncSetAttribute(k_dn_rec, cudaFuncAttributeMaxDynamicSharedMemorySize, (128 * 128 + 256) * 4));
 }
 
 // test hook FLASH_TEST_VRAM_HOG_MB=n: after load every card allocates all its free memory but n MB and keeps it (a

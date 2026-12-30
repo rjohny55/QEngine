@@ -687,11 +687,26 @@ void set_dec8() {
 }
 constexpr int kDecKG = 2;
 
-template <int NW, bool F8, bool DEC>
-constexpr size_t smem_for() { return smem_bytes<NW, F8, bkv_for<F8, DEC>(), !DEC>(); }
+template <int NW, bool F8, bool DEC, int BKV = bkv_for<F8, DEC>()>
+constexpr size_t smem_for() { return smem_bytes<NW, F8, BKV, !DEC>(); }
+
+thread_local int attention_smem_limit = 0;
+
+int attention_limit() {
+    if (!attention_smem_limit) attention_smem_limit = qe_shared_memory_limit();
+    return attention_smem_limit;
+}
 
 template <int NW, bool F8, bool DEC>
 void set_attr() {
+    if constexpr (!F8 && DEC) {
+        if (smem_for<NW, F8, DEC>() > size_t(attention_limit())) {
+            CUDA_CHECK(cudaFuncSetAttribute(attn_tc_kernel<NW, F8, DEC, 16>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int)smem_for<NW, F8, DEC, 16>()));
+            return;
+        }
+    }
     CUDA_CHECK(cudaFuncSetAttribute(attn_tc_kernel<NW, F8, DEC>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)smem_for<NW, F8, DEC>()));
@@ -701,6 +716,13 @@ template <int NW, bool F8, bool DEC>
 void launch(dim3 grid, const bf16* q, const void* kc, const void* vc, const AttnShape& s,
             const float* proj, int ld, const int* pos, int m, bf16* out, float* work,
             cudaStream_t st) {
+    if constexpr (!F8 && DEC) {
+        if (smem_for<NW, F8, DEC>() > size_t(attention_limit())) {
+            attn_tc_kernel<NW, F8, DEC, 16><<<grid, threads_for<NW>(), smem_for<NW, F8, DEC, 16>(), st>>>(
+                q, kc, vc, s, proj, ld, pos, m, out, work);
+            return;
+        }
+    }
     attn_tc_kernel<NW, F8, DEC><<<grid, threads_for<NW>(), smem_for<NW, F8, DEC>(), st>>>(
         q, kc, vc, s, proj, ld, pos, m, out, work);
 }

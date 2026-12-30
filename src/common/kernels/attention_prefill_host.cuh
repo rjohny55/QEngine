@@ -103,6 +103,7 @@ size_t attention_prefill_work_floats(int max_rows_x_splits, int nq) {
 
 template <bool QK8, int NW>
 static void set_pf8() {
+    if (p8_smem<QK8, NW * 8>() > size_t(attention_limit())) return;
     CUDA_CHECK(cudaFuncSetAttribute(attn_pf8_kernel<QK8, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)p8_smem<QK8, NW * 8>()));
     CUDA_CHECK(cudaFuncSetAttribute(attn_pf8_kernel<QK8, NW>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
@@ -110,11 +111,11 @@ static void set_pf8() {
 // QE_PATTN_NW: warps of attn_pf8_kernel (8 = 128 rows, 64-key tiles, 1 block/SM; 4 = 64 rows, 32-key tiles, 2 blocks/SM)
 static bool pf8_pp() {  // QE_PATTN_PP=1: the ping-pong kernel attn_pp8_kernel (fp16 Q K^T only)
     static const bool pp = env_set("QE_PATTN_PP") ? env_int("QE_PATTN_PP", false) != 0 : false;
-    return pp;
+    return pp && size_t(attention_limit()) >= kPKSmem;
 }
 static int pf8_nw() {
     static const int nw = env_int("QE_PATTN_NW", 8);
-    return nw == 4 ? 4 : 8;
+    return nw == 4 || p8_smem<false, 64>() > size_t(attention_limit()) ? 4 : 8;
 }
 template <bool QK8, int NW>
 static void launch_pf8(int m, int splits, const bf16* q, const void* kc, const void* vc, const AttnShape& s2,
@@ -127,12 +128,14 @@ static void launch_pf8(int m, int splits, const bf16* q, const void* kc, const v
 void attention_prefill_init() {
     set_attr<4, false, false>();
     set_attr<4, true, false>();
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPPSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pp8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pkv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPKSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pkv_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pkp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPKSmem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_pkp_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    if (size_t(attention_limit()) >= kPKSmem) {
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pp8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPPSmem));
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pp8_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pkv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPKSmem));
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pkv_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pkp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kPKSmem));
+        CUDA_CHECK(cudaFuncSetAttribute(attn_pkp_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    }
     {
         const int cpos = env_int("QE_PKP_CPOS", 50);
         CUDA_CHECK(cudaMemcpyToSymbol(s_pkp_cpos, &cpos, sizeof(int)));
@@ -190,9 +193,11 @@ void attention_decode_tc_init() {
     set_dec8d<1>();
     set_dec8d<2>();
     set_dec8d<3>();
-    set_dec8<1, kDecKG>();
-    set_dec8<2, kDecKG>();
-    set_dec8<3, kDecKG>();
+    if (size_t(attention_limit()) >= dec8_smem<3, kDecKG>()) {
+        set_dec8<1, kDecKG>();
+        set_dec8<2, kDecKG>();
+        set_dec8<3, kDecKG>();
+    }
     set_attr<1, false, true>();
     set_attr<2, false, true>();
     set_attr<3, false, true>();
@@ -218,6 +223,7 @@ static bool pattn_smooth() {
 // conversion + attention launch pair per window (attn_pkv_kernel), 0 = off
 int g_pattn_kvpre = -1, g_pkp_splits = -1, g_pkp_min = -1;  // bench overrides (qe_pattn_mode), -1: env / default
 static int pattn_kvpre() {
+    if (size_t(attention_limit()) < kPKSmem) return 0;
     static const int v = env_int("QE_PATTN_KVPRE", 2);
     return g_pattn_kvpre >= 0 ? g_pattn_kvpre : v;
 }
@@ -475,6 +481,7 @@ void attention_prefill(const bf16* q, const void* kc, const void* vc, const Attn
 }
 
 static int dec8d_mode() {
+    if (size_t(attention_limit()) < dec8_smem<3, kDecKG>()) return 2;
     static const int d8d = env_int("QE_ATTN_DEC8D", 2);
     return d8d;
 }

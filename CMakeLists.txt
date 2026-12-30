@@ -185,13 +185,12 @@ set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/common/kernels/gemm.cu APPEN
 # Qwen3.8-27B engine (src/models/q27/, AGENTS.md there): the engine TUs + ${KERNELS}
 set(QE_Q27_SRC src/models/q27/capi.cpp src/models/q27/config.cpp src/models/q27/engine_worker.cpp src/models/q27/drafter.cpp
                src/models/q27/engine.cpp)
-add_library(qengine SHARED ${KERNELS} ${QE_Q27_SRC} src/common/load_safetensors.cpp src/common/build_id.cpp)
+add_library(qengine SHARED ${QE_Q27_SRC} src/common/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 target_include_directories(qengine PUBLIC src)
 target_include_directories(qengine PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(qengine PUBLIC CUDA::cudart CUDA::cuda_driver)
 add_dependencies(qengine qe_build_id)  # qe_build.txt next to the library is current when it is linked
 if(WIN32)  # [win] 27B engine DLL: the POSIX shims linked in, the C API exported, psapi (as the Flash-Next / Qwen4 targets)
-  target_sources(qengine PRIVATE ${QE_WIN_SRC})
   set_target_properties(qengine PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
   target_link_libraries(qengine PRIVATE psapi)
 endif()
@@ -587,3 +586,10 @@ elseif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/engine.cu AND NOT WIN32
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
   set_source_files_properties(src/models/glm/tier_lane.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
 endif()
+
+add_executable(cuda_compat_unit tests/cuda_compat_unit.cu)
+target_include_directories(cuda_compat_unit PRIVATE src/common)
+target_compile_options(qkernels PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/common/kernels/cuda_compat.cuh>")
+foreach(t qfn_obj qwen4_obj)
+ target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--pre-include=${CMAKE_CURRENT_SOURCE_DIR}/src/common/kernels/cuda_compat.cuh>")
+endforeach()

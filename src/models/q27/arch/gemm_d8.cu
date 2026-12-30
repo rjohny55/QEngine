@@ -40,26 +40,19 @@ constexpr float kD8Magic = 12582912.f;  // 1.5 * 2^23
 constexpr uint32_t kD8MagicBits = 0x4B400000u;
 
 __device__ __forceinline__ void d8_cp16(unsigned smem, const void* gmem, int bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(smem), "l"(gmem), "r"(bytes));
+    qe::cuda_compat::copy_to_shared<16>(smem,gmem,bytes);
 }
-__device__ __forceinline__ void d8_commit() { asm volatile("cp.async.commit_group;"); }
-template <int N> __device__ __forceinline__ void d8_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }
+__device__ __forceinline__ void d8_commit() { qe::cuda_compat::copy_commit(); }
+template <int N> __device__ __forceinline__ void d8_wait() { qe::cuda_compat::copy_wait<N>(); }
 
 __device__ __forceinline__ void d8_mma_init(uint32_t c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                             uint32_t b0, uint32_t b1) {
-    asm(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%10,%10,%10,%10};"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kD8MagicBits));
+    c[0]=c[1]=c[2]=c[3]=kD8MagicBits;
+    qe::cuda_compat::mma_int8<false>(c[0],c[1],c[2],c[3],a0,a1,a2,a3,b0,b1);
 }
 __device__ __forceinline__ void d8_mma(uint32_t c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
-    asm(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_int8<false>(c[0],c[1],c[2],c[3],a0,a1,a2,a3,b0,b1);
 }
 // nibbles of rows g (low) / g + 8 (high) -> 16 (u - 8) as int8 (4 values each)
 __device__ __forceinline__ uint32_t d8_lo(uint32_t q) { return ((q & 0x0F0F0F0Fu) << 4) ^ 0x80808080u; }

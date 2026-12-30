@@ -45,10 +45,10 @@ __global__ void __launch_bounds__(256, 4) gemv_w4h_early_kernel(const uint4* __r
     for (int j = 0; j < S; j++)
         if (gb + D + j < ge) {
             const uint4* src = qp + (size_t)(2 * (gb + D + j)) * 32;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(stw + j * 64 + lane)), "l"(src));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(stw + j * 64 + 32 + lane)), "l"(src + 32));
+            qe::cuda_compat::copy_to_shared<16>((unsigned)__cvta_generic_to_shared(stw + j * 64 + lane), src);
+            qe::cuda_compat::copy_to_shared<16>((unsigned)__cvta_generic_to_shared(stw + j * 64 + 32 + lane), src + 32);
         }
-    asm volatile("cp.async.commit_group;");
+    qe::cuda_compat::copy_commit();
     if (fused && r < arf::items(far)) arf::ll16_chunk(far);  // this block also reduces 32 words of a row
     if (flag) {
         if (threadIdx.x == 0) {
@@ -74,7 +74,7 @@ __global__ void __launch_bounds__(256, 4) gemv_w4h_early_kernel(const uint4* __r
         }
         __syncthreads();
     }
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    qe::cuda_compat::copy_wait_all();
     __syncwarp();
     float acc[1][4] = {{0.f, 0.f, 0.f, 0.f}};
     for (int g0 = gb; g0 < ge; g0 += D) {

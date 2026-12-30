@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(128) k_qsa_attn_tc(const float* __restrict__ q
     const int r0 = warp * 16 + (lane >> 2), r1 = r0 + 8;
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     float o[HD / 8][4];
 #pragma unroll
     for (int j = 0; j < HD / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
     const int kend = owned_upto(p, pos + min(tb + 16 * RG, m) - 1);
     const int nr0 = tb + r0 < m ? owned_upto(p, pos + tb + r0) : 0;
     const int nr1 = tb + r1 < m ? owned_upto(p, pos + tb + r1) : 0;
-    const int wmax = __reduce_max_sync(0xffffffffu, max(nr0, nr1));
+    const int wmax = qe::cuda_compat::warp_extreme<true>(max(nr0, nr1));
     const int ntile = (kend + TB_KEYS - 1) / TB_KEYS, S = gridDim.z, z = blockIdx.z;
     const int tile0 = z * ntile / S, tile1 = (z + 1) * ntile / S;
     float o[HD / 8][4];
@@ -453,16 +453,16 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
                 kv_rowp<true>(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
                 const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr4 + key * (HD / 2) + ch * 16);
                 const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr4 + key * (HD / 2) + ch * 16);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+                qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+                qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
                 if (ch == 0) {
                     const unsigned a = (unsigned)__cvta_generic_to_shared(Ks4 + key * 8);
                     const unsigned b = (unsigned)__cvta_generic_to_shared(Vs4 + key * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(a), "l"(s0), "r"(ok ? 16 : 0));
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(b), "l"(s1), "r"(ok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(a, s0, ok ? 16 : 0);
+                    qe::cuda_compat::copy_to_shared<16>(b, s1, ok ? 16 : 0);
                 }
             }
-            asm volatile("cp.async.commit_group;");
+            qe::cuda_compat::copy_commit();
             return;
         }
         for (int c = threadIdx.x; c < TB_KEYS * (HD / 16); c += blockDim.x) {
@@ -473,8 +473,8 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned sk = (unsigned)__cvta_generic_to_shared(Kr + key * HD + ch * 16);
             const unsigned sv = (unsigned)__cvta_generic_to_shared(Vr + key * HD + ch * 16);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sk), "l"(k8 + ch * 16), "r"(ok ? 16 : 0));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sv), "l"(v8 + ch * 16), "r"(ok ? 16 : 0));
+            qe::cuda_compat::copy_to_shared<16>(sk, k8 + ch * 16, ok ? 16 : 0);
+            qe::cuda_compat::copy_to_shared<16>(sv, v8 + ch * 16, ok ? 16 : 0);
         }
         if (threadIdx.x < TB_KEYS) {
             const int r = k0 + threadIdx.x;
@@ -484,15 +484,15 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             kv_rowp(km, kc, vc, ks, vs, rb0, ok ? r : 0, kvh, k8, v8, s0, s1);
             const unsigned a = (unsigned)__cvta_generic_to_shared(ksr + threadIdx.x);
             const unsigned b = (unsigned)__cvta_generic_to_shared(vsr + threadIdx.x);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(a), "l"(s0), "r"(ok ? 4 : 0));
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(b), "l"(s1), "r"(ok ? 4 : 0));
+            qe::cuda_compat::copy_to_shared<4>(a, s0, ok ? 4 : 0);
+            qe::cuda_compat::copy_to_shared<4>(b, s1, ok ? 4 : 0);
         }
-        asm volatile("cp.async.commit_group;");
+        qe::cuda_compat::copy_commit();
     };
     if (tile0 < tile1) issue(tile0);
     for (int tile = tile0; tile < tile1; tile++) {
         const int k0 = tile * TB_KEYS;
-        asm volatile("cp.async.wait_group 0;");
+        qe::cuda_compat::copy_wait<0>();
         __syncthreads();  // staging complete; every warp is done with the previous fp16 tile
         if constexpr (K4) {
             for (int c = threadIdx.x; c < TB_KEYS * 8; c += blockDim.x) {  // (key, group of 32 dims)

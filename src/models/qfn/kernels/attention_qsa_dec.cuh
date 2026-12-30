@@ -570,10 +570,10 @@ if constexpr (F16) {
 #pragma unroll
                 for (int c = 0; c < 16; c++) {
                     const unsigned sa = (unsigned)__cvta_generic_to_shared(Ks + key * QD_SROW + hf * 128 + c * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(k16 + c * 8), "r"(ok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(sa, k16 + c * 8, ok ? 16 : 0);
                 }
-                asm volatile("cp.async.commit_group;");
-                asm volatile("cp.async.wait_group 0;");
+                qe::cuda_compat::copy_commit();
+                qe::cuda_compat::copy_wait<0>();
             } else if constexpr (GATE == 3) {  // timing: the K bytes loaded, no widening / shared stores
                 uint32_t x = 0;
 #pragma unroll
@@ -650,10 +650,10 @@ if constexpr (F16) {
 #pragma unroll
                 for (int c = 0; c < 16; c++) {
                     const unsigned sa = (unsigned)__cvta_generic_to_shared(Vs + key * QD_SROW + hf * 128 + c * 8);
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(vrow + c), "r"(vok ? 16 : 0));
+                    qe::cuda_compat::copy_to_shared<16>(sa, vrow + c, vok ? 16 : 0);
                 }
-                asm volatile("cp.async.commit_group;");
-                asm volatile("cp.async.wait_group 0;");
+                qe::cuda_compat::copy_commit();
+                qe::cuda_compat::copy_wait<0>();
             } else if constexpr (GATE == 3) {
                 uint32_t x = 0;
 #pragma unroll

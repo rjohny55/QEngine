@@ -14,17 +14,17 @@ template <int WT> constexpr int block_rows() { return 32 * (8 / WT); }
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred) {
     const unsigned s = __cvta_generic_to_shared(smem);
     const int n = pred ? 16 : 0;
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(gmem), "r"(n));
+    qe::cuda_compat::copy_to_shared<16>(s, gmem, n);
 }
 __device__ __forceinline__ void cp_async8(void* smem, const void* gmem, bool pred) {
     const unsigned s = __cvta_generic_to_shared(smem);
     const int n = pred ? 8 : 0;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(s), "l"(gmem), "r"(n));
+    qe::cuda_compat::copy_to_shared<8>(s, gmem, n);
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void cp_async_commit() { qe::cuda_compat::copy_commit(); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+    qe::cuda_compat::copy_wait<N>();
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], const void* smem) {
@@ -35,11 +35,7 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t r[4], const void* smem) {
 }
 
 __device__ __forceinline__ void mma_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-        "{%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_bf16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], b0, b1);
 }
 
 // X tile in shared memory: [BT tokens][BK k] bf16, 128-byte rows, 16-byte chunks XOR-swizzled
@@ -223,11 +219,7 @@ __global__ void __launch_bounds__(kThreads) gemm_kernel(const uint4* __restrict_
 // fp16 partial is scaled by the weight group scale and added to fp32 accumulators; the token
 // scale is applied in the epilogue.
 __device__ __forceinline__ void mma_h16(uint32_t c[2], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, "
-        "{%0,%1};"
-        : "+r"(c[0]), "+r"(c[1])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    qe::cuda_compat::mma_fp16_packed(c[0], c[1], a[0], a[1], a[2], a[3], b0, b1);
 }
 
 __device__ __forceinline__ void dequant_int_h(uint32_t q, uint32_t a[4]) {

@@ -261,10 +261,10 @@ static bool dn_core2_seg(const DnSegs& g, const float* cv, int ch, const DeltaSh
 // idling between the load and compute phases of a wave.
 __device__ __forceinline__ void cpa4(float* sdst, const float* gsrc) {
     const unsigned sa = (unsigned)__cvta_generic_to_shared(sdst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(sa), "l"(gsrc));
+    qe::cuda_compat::copy_to_shared<4>(sa, gsrc);
 }
-__device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cpa_wait1() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ __forceinline__ void cpa_commit() { qe::cuda_compat::copy_commit(); }
+__device__ __forceinline__ void cpa_wait1() { qe::cuda_compat::copy_wait<1>(); }
 
 // KS: shared-memory stride of a lane's 16 k / q entries (16 dense; 20: [q27-dn-core3-pad] no 4-way bank conflict on the
 // 128-bit loads; same values, same order)

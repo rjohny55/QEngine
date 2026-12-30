@@ -110,8 +110,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
             const __half* xrow = x + (size_t)tl[pj.off + t0 + (st_r < m ? st_r : 0)] * H + st_p * 8;
             auto stage = [&](int ch, int b) {
                 const unsigned dst = (unsigned)__cvta_generic_to_shared(&xs[b][st_r][st_p * 8]);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xrow + (size_t)ch * 64));
-                asm volatile("cp.async.commit_group;");
+                qe::cuda_compat::copy_to_shared<16>(dst, xrow + (size_t)ch * 64);
+                qe::cuda_compat::copy_commit();
             };
             float acc[2][NT][4];
 #pragma unroll
@@ -127,9 +127,9 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
                     stage(ch + 1, b ^ 1);
                     wn0 = __ldg(qp0 + (size_t)(ch + 1) * 32);
                     wn1 = __ldg(qp1 + (size_t)(ch + 1) * 32);
-                    asm volatile("cp.async.wait_group 1;");
+                    qe::cuda_compat::copy_wait<1>();
                 } else {
-                    asm volatile("cp.async.wait_group 0;");
+                    qe::cuda_compat::copy_wait<0>();
                 }
                 __syncthreads();
                 const int gi = ch >> 1;

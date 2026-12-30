@@ -7,6 +7,8 @@
 void Worker::lsa_load(const std::string& path) {
     // refusals: one behaviour (LSA off, the reason on stdout with the start-up lines, the server runs dense)
     const char* why = !lsa_allowed_ ? lsa_refusal_.c_str() : !kv_fp8_ || kv4_ ? "it needs the FP8 KV cache (QE_KV_FP8=1, not QE_KV_BITS=4)" : nullptr;
+    if (!why && qe_shared_memory_limit() < kLsaUnionSmem + 4096)
+        why = "the LSA kernels need more shared memory than this GPU provides";
     if (why) {
         if (rank == 0) printf("LSA off: %s; full attention\n", why);
         return;

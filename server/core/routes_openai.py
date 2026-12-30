@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from core import runtime
 from core.detok import LpText
 from core.history import once
-from core.job import Cancelled
+from core.job import Cancelled, TokenUsageProgress
 from core.request import (InputError, bad_param, content_parts, guard_budget, json_body, logprob_params, reasoning_excluded,
                           reply_thinking, request_shape_error, structured, template_kwargs, tool_choice_of)
 from core.runtime import KEEPALIVE, REQ_PROF, STEP_PROF, _pc, keepalive_due, stamped
@@ -163,6 +163,9 @@ def add_routes(app, gen, args, model_name):
             return u
 
         if body.get("stream"):
+            options = body.get("stream_options")
+            params["continuous_usage"] = (isinstance(options, dict) and options.get("include_usage") is True
+                                          and options.get("continuous_usage_stats") is True)
             async def sse():
                 lp_buf = []  # logprobs entries that wait for a content chunk (the parser may hold text back)
 
@@ -181,6 +184,11 @@ def add_routes(app, gen, args, model_name):
                 text_seen, t_role = [False], t_in
                 sse_s = [0.0, 0]  # QE_STEP_PROF: event-loop time of parser + chunk JSON, chunks
                 async for item in fault_events(stream_bridge(gen, ids, params, aff, req, runtime.SSE_KEEPALIVE_S)):
+                    if isinstance(item, TokenUsageProgress):
+                        progress = {"id": rid, "object": "chat.completion.chunk", "created": created,
+                                    "model": model_name, "choices": [], "usage": usage(item._asdict())}
+                        yield "data: " + json.dumps(progress) + "\n\n"
+                        continue
                     if item is KEEPALIVE or (type(item) in (str, LpText) and keepalive_due(last_w)):
                         # (an SSE comment: clients skip it; the role chunk still comes with the first token; also while
                         # the parser holds every item back: a tool call, hidden reasoning)

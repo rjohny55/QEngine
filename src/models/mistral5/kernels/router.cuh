@@ -57,7 +57,7 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
                 auto ok = [&](const uint4& z) { return z.w == tag; };
                 const bool two = t + T < GW;
                 if constexpr (NG == 4) {                 // every block of this job has at least 128 threads: one word a thread
-                    static_assert(GW <= 128);
+                    static_assert(NG != 4 || GW <= 128);
                     if (t < GW) polln<NP>(in[0], {rd + peer(p.e.rank, 0) * GW * 16, rd + peer(p.e.rank, 1) * GW * 16, rd + peer(p.e.rank, 2) * GW * 16}, ok);
                 } else if constexpr (NG == 3) {
                     const char *p0 = rd + peer(p.e.rank, 0) * GW * 16, *p1 = rd + peer(p.e.rank, 1) * GW * 16;

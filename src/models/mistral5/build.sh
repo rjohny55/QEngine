@@ -15,7 +15,7 @@ if [ -z "${ARCHS:-}" ]; then ARCHS="$( (nvidia-smi --query-gpu=compute_cap --for
 AR=""
 for a in $(echo "$ARCHS" | tr ';,' '  ' | tr -s ' \n' '\n' | sort -nu); do AR="$AR -gencode arch=compute_$a,code=[sm_$a,compute_$a]"; done
 echo "code for:$AR"
-NV=($NVCC -O3 -std=c++20 $AR -ccbin "$CXX" ${EXTRA:-})
+NV=($NVCC --pre-include=../../common/kernels/cuda_compat.cuh -O3 -std=c++20 $AR -ccbin "$CXX" ${EXTRA:-})
 . ../../common/build_steps.sh
 P=${PROF:-0}
 steps_begin $((16 + 6 * P)) "Mistral 5 Nano"

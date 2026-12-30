@@ -1,0 +1,594 @@
+diff --git a/src/models/glimmer/attention.cu b/src/models/glimmer/attention.cu
+--- a/src/models/glimmer/attention.cu	2026-12-30 14:36:37.831218062 +0000
++++ b/src/models/glimmer/attention.cu	2026-12-30 16:26:43.110739863 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // The attention kernels of Muse Glimmer 1.5 (kernels/attention.cuh) and their launch. A source file of its own for one option of the assembler, --register-usage-level=6
+ // (build.sh, CMakeLists.txt): the global loop runs at its register limit, and with the usual level it takes 8 % longer. The option counts for a whole file, and other kernels
+ // have not been measured with it.
+diff --git a/src/models/glimmer/attention_small.cu b/src/models/glimmer/attention_small.cu
+--- a/src/models/glimmer/attention_small.cu	2026-12-30 14:36:37.831218062 +0000
++++ b/src/models/glimmer/attention_small.cu	2026-12-30 16:26:43.112841952 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // The window attention over 4-bit keys (GLIMMER_KV=4) and its launch: k_attention with the warps that widen tiles, as in the global layers. A source file of its own, so that the default's
+ // kernels (attention.cu) stay the instructions that were measured.
+ #include <stdexcept>
+diff --git a/src/models/glimmer/attention_wide.cu b/src/models/glimmer/attention_wide.cu
+--- a/src/models/glimmer/attention_wide.cu	2026-12-30 14:36:37.831218062 +0000
++++ b/src/models/glimmer/attention_wide.cu	2026-12-30 16:26:43.110821268 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // The attention kernels of GLIMMER_KV=16 (kernels/attention_wide.cuh) and their launch. A source file of its own for its compiler options (build.sh, CMakeLists.txt).
+ #include <stdexcept>
+ #include <string>
+diff --git a/src/models/glimmer/capi.cpp b/src/models/glimmer/capi.cpp
+--- a/src/models/glimmer/capi.cpp	2026-12-30 14:36:37.831756967 +0000
++++ b/src/models/glimmer/capi.cpp	2026-12-30 16:26:43.109084318 +0000
+@@ -81,7 +81,7 @@
+         Cards cards = choose_cards(asked, present, c.slots, embedding_on_cards);
+         for (const std::string& s : cards.log) say(s);
+         if (std::none_of(asked.begin(), asked.end(), [](const Gpu& g) { return g.code; })) throw std::runtime_error("card " + std::to_string(asked[0].dev) + ": " + no_code(asked[0]));
+-        auto others = [&] { std::vector<int> v; for (const Gpu& g : asked) if (g.ok && g.arch >= 86 && std::find(cards.use.begin(), cards.use.end(), g.dev) == cards.use.end()) v.push_back(g.dev); return v; };
++        auto others = [&] { std::vector<int> v; for (const Gpu& g : asked) if (g.ok && g.arch == 75 && std::find(cards.use.begin(), cards.use.end(), g.dev) == cards.use.end()) v.push_back(g.dev); return v; };
+         const auto context = [&] { return std::min<long long>({max_t > 0 ? max_t : 1 << 20, h->e->pool_positions() - (long long)h->e->pages_of_rings() * 512 - 1024, 1 << 20}); };
+         auto start = [&] {
+             h->e.reset();
+diff --git a/src/models/glimmer/engine.cu b/src/models/glimmer/engine.cu
+--- a/src/models/glimmer/engine.cu	2026-12-30 14:36:37.861760127 +0000
++++ b/src/models/glimmer/engine.cu	2026-12-30 16:26:43.115423457 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // Muse Glimmer 1.5 30B engine, one translation unit for the cards. Layout of the files: AGENTS.md.
+ #include <algorithm>
+ #include <chrono>
+@@ -207,7 +208,7 @@
+ }
+ 
+ // A step in halves (kernels/step_half.cuh) pays only if its rows and tiles find an SM each on every card
+-bool Engine::Impl::halved(int T) const {
++bool Engine::Impl::halved(int T) const { return false;
+     if (T > halves) return false;
+     const int n = early_tiles_of((T + 7) / 8);
+     int most = 0;
+@@ -380,10 +381,10 @@
+         size_t fr = 0, tot = 0;
+         if (d >= 0 && d < present && cudaGetDeviceProperties(&pr, d) == cudaSuccess) {
+             g.arch = pr.major * 10 + pr.minor, g.sms = pr.multiProcessorCount;
+-            g.ok = g.arch < 86 || (cudaSetDevice(d) == cudaSuccess && qe_mem_info(&fr, &tot) == cudaSuccess);   // (the figure that the pools go by)
++            g.ok = g.arch != 75 || (cudaSetDevice(d) == cudaSuccess && qe_mem_info(&fr, &tot) == cudaSuccess);   // (the figure that the pools go by)
+             g.free = (double)fr;
+             cudaFuncAttributes fa;
+-            g.code = g.arch < 86 || !g.ok || cudaFuncGetAttributes(&fa, k_embed) == cudaSuccess;   // else the start would seem to work and every request fail
++            g.code = g.arch != 75 || !g.ok || cudaFuncGetAttributes(&fa, k_embed) == cudaSuccess;   // else the start would seem to work and every request fail
+             if (!g.code) cudaGetLastError();   // (the error stays set and would stop the first launch on another card)
+         }
+         v.push_back(g);
+@@ -477,7 +478,7 @@
+ }
+ void Engine::record(const SteerRow& steer) {
+     std::vector<int> ids(GRAPH_ROWS, 1);
+-    if (const int z = p->now.zero) {                         // rounds of several conversations have as few rows too, and a graph of their own
++    if (const int z = 0) {                         // rounds of several conversations have as few rows too, and a graph of their own
+         sync(), p->now.zero = 0;
+         for (int n = 1; n <= std::min(z, 16); n++) forward({{0, 0, ids.data(), n, n, steer}});
+         sync(), p->now.zero = z;
+@@ -485,7 +486,7 @@
+         for (int i = 0; i < WZ_TOK; i++) parent[i] = i % 11 ? i - 1 : i ? 0 : -1;
+         for (int n = 17; n <= z; n++) forward({{0, 0, ids.data(), n, n, steer, parent.data()}});
+     }
+-    for (int n = 1; n <= GRAPH_ROWS; n++) forward({{0, 0, ids.data(), n, n, steer}});   // the last of all: the drafter's warm-up takes the rows of the step before it
++    for (int n = 1; n <= GRAPH_ROWS; n++) if (n <= 8 || n==16 || n==32 || n==GRAPH_ROWS) forward({{0, 0, ids.data(), n, n, steer}});   // the last of all: the drafter's warm-up takes the rows of the step before it
+ }
+ double Engine::warmup() {
+     const auto t0 = std::chrono::steady_clock::now();
+diff --git a/src/models/glimmer/exchange_cards.h b/src/models/glimmer/exchange_cards.h
+--- a/src/models/glimmer/exchange_cards.h	2026-12-30 14:36:37.861760127 +0000
++++ b/src/models/glimmer/exchange_cards.h	2026-12-30 16:26:43.109271242 +0000
+@@ -62,7 +62,7 @@
+         if (std::any_of(g.begin(), g.end(), [&](const Gpu& y) { return y.dev == x.dev; })) continue;
+         if (x.dev < 0 || x.dev >= present) say(x.dev, "there are " + std::to_string(present) + " cards, numbered from 0");
+         else if (!x.ok) say(x.dev, "it does not answer or has no free memory");
+-        else if (x.arch < 86) say(x.dev, "the engine needs an RTX 30 card or a newer one");
++        else if (x.arch != 75) say(x.dev, "the engine needs SM75");
+         else if (!x.code) say(x.dev, no_code(x));
+         else g.push_back(x);
+     }
+diff --git a/src/models/glimmer/kernels/attention.cuh b/src/models/glimmer/kernels/attention.cuh
+--- a/src/models/glimmer/kernels/attention.cuh	2026-12-30 14:36:37.862760232 +0000
++++ b/src/models/glimmer/kernels/attention.cuh	2026-12-30 16:26:43.116832375 +0000
+@@ -52,14 +52,14 @@
+ constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
+ constexpr int A_KEEP = 4;                                    // DEC: row tiles of a block that wait for stage 3: a plan has at most so many splits a block
+ template <bool LOADS> constexpr int A_TH = (A_W + (LOADS ? A_LD : 0)) * 32;   // threads of a block; LOADS: with warps that only load key tiles (4-bit tiles read as INT8)
+-constexpr int A_S = 4, A_LA = 2, A_JG = 4, A_NAP = 200;   // slots, tiles a warp fills ahead, groups of 8 keys scored at once; ns between two questions of a loading warp (50 to 500: the same time)
++constexpr int A_S = 2, A_LA = 1, A_JG = 4, A_NAP = 200;   // slots, tiles a warp fills ahead, groups of 8 keys scored at once; ns between two questions of a loading warp (50 to 500: the same time)
+ struct Yes { static constexpr bool value = true; };
+ struct No { static constexpr bool value = false; };
+ constexpr int A_Q = A_S * T8_B, A_BAR = A_Q + UROWS * HD, A_MQ = A_BAR + 2 * A_S * 8, A_LO = A_MQ + 16;   // A_LO (global layers): {L, off} of a lane between two tiles
+ template <bool LOADS> constexpr int A_SMEM = A_LO + (LOADS ? UROWS * 32 : 0);   // of a block
+-static_assert(A_SMEM<true> <= 101376, "shared memory of an SM");
++static_assert(A_SMEM<true> <= 65536, "shared memory of an SM");
+ template <int F> constexpr bool F_LOADS = KV_FORM[F].bits == 4 && !KV_FORM[F].wide;   // a format whose tiles are widened to INT8 by the loading warps
+-constexpr int W_QB = 4096, W_Q0 = T16_B, W_SMEM = A_SMEM<true>;   // the wide formats (attention_wide.cuh): bytes of a row tile of Q, their place behind the one slot; shared memory (stage 2 needs more than stage 1)
++constexpr int W_QB = 4096, W_Q0 = T16_B, W_SMEM = 98304;   // the wide formats (attention_wide.cuh): bytes of a row tile of Q, their place behind the one slot; shared memory (stage 2 needs more than stage 1)
+ static_assert(W_Q0 + A_W * W_QB <= W_SMEM);
+ template <int F> constexpr int F_TH = A_TH<F_LOADS<F>>;      // threads and shared memory of a kernel by the format of its keys
+ template <int F> constexpr int F_SMEM = KV_FORM[F].wide ? W_SMEM : A_SMEM<F_LOADS<F>>;
+@@ -67,39 +67,43 @@
+ 
+ #ifndef GL_ON_HOST
+ DI void mma_u8(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+-    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+-        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b0));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b0));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b1));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b1));
+ }
+ DI void mma_u8_0(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const uint4& m) {
+-    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
++    c[0]=m.x; c[1]=m.y; c[2]=m.z; c[3]=m.w; asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b0));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b0));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b1));
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b1));
+ }
+-DI __half2 h2ex2(__half2 x) { uint32_t y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(hu(x))); return uh(y); }
++DI __half2 h2ex2(__half2 x) { return __floats2half2_rn(exp2f(__low2float(x)), exp2f(__high2float(x))); }
+ DI float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+ DI void touch(const void* p) { uint32_t v; asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p)); }
+ DI void ahead(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }   // into L2
+ // barrier objects in shared memory: a phase ends when `count` have arrived; whoever waits asks for the parity of the phases that have ended
+-DI void bar_init(unsigned at, int count) { asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(at), "r"(count) : "memory"); }
++DI void bar_init(unsigned at, int count) { qe::cuda_compat::barrier_init(at,count); }
+ DI void bar_wait(unsigned at, unsigned parity) {
+     uint32_t ok;
+-    do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(at), "r"(parity) : "memory"); } while (!ok);
++    do { ok = qe::cuda_compat::barrier_ready(at,parity); } while (!ok);
+ }
+ DI void bar_wait_asleep(unsigned at, unsigned parity) {      // with naps between the questions, for a warp that is ahead: a question is five instructions of a scheduler that others need
+     for (;;) {
+         uint32_t ok;
+-        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(at), "r"(parity) : "memory");
++        ok = qe::cuda_compat::barrier_ready(at,parity);
+         if (ok) return;
+         asm volatile("nanosleep.u32 %0;" ::"r"(A_NAP));
+     }
+ }
+ DI void bar_arrive_flat(unsigned at) {                        // bar_arrive without a branch, for the middle of a loop
+     unsigned long long z;
+-    asm volatile("{ .reg .pred p; setp.eq.u32 p, %2, 0; @p mbarrier.arrive.shared.b64 %0, [%1]; }" : "=l"(z) : "r"(at), "r"(threadIdx.x & 31) : "memory");
++    if ((threadIdx.x & 31)==0) qe::cuda_compat::barrier_arrive(at);
+ }
+ DI void bar_arrive(unsigned at) {                             // of a warp, behind all its loads and stores
+-    if ((threadIdx.x & 31) == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(at) : "memory"); }
++    if ((threadIdx.x & 31) == 0) { unsigned long long z; qe::cuda_compat::barrier_arrive(at); }
+ }
+-DI void bar_arrive_copies(unsigned at) { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(at) : "memory"); }   // of a thread, once its copies are there
++DI void bar_arrive_copies(unsigned at) { qe::cuda_compat::barrier_arrive(at); }   // of a thread, once its copies are there
+ DI void grid_barrier(unsigned* s, int grid) {                // counts arrivals; a round = grid of them
+     __threadfence();
+     __syncthreads();
+@@ -238,7 +242,7 @@
+     if (tid == 0) *reinterpret_cast<uint4*>(sm + A_MQ) = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);   // start of the integer sums
+     if (tid == 0)
+         for (int i = 0; i < A_S; i++) {
+-            bar_init(bar + i * 8, LOADS ? A_LD : A_TH<false>);
++            bar_init(bar + i * 8, LOADS ? A_LD : A_W);
+             bar_init(bar + (A_S + i) * 8, A_W);
+         }
+     // the first entries of the work lists into L1 while the other blocks finish: behind the barrier every round trip counts
+@@ -282,7 +286,7 @@
+ #pragma unroll
+         for (int i = 0; i < 3; i++)
+             if (tid + i * A_TH<false> < T8_B / 16) cp16(d + i * A_TH<false> * 16, src + (tid + i * A_TH<false>) * 16);
+-        bar_arrive_copies(bar + sl * 8);
++        __syncwarp(); bar_arrive(bar + sl * 8);
+         if (++ft == s->b) { fs++; if (fs < s1) ft = a.seg[fs].a; }
+     };
+ #pragma unroll 1
+@@ -595,7 +599,7 @@
+         if (KEYS == KEYS_REST && fr && warp < 8)              // asked for beside the parts
+ #pragma unroll
+             for (int i = 0; i < 2; i++) if (i < s.front) fx[i] = ld4v(fr + i * a.front_half + tid * 16), fy[i] = ld4v(fr + i * a.front_half + 4096 + g * 16);
+-        constexpr int SLOT = 4096 + 128, AHEAD = 21;          // bytes of a part: values, then {max, weight} of 16 rows
++        constexpr int SLOT = 4096 + 128, AHEAD = 13;          // bytes of a part: values, then {max, weight} of 16 rows
+         static_assert(AHEAD * SLOT <= F_SMEM<F> - 1024, "the rows' largest values lie behind the staged parts");
+         uint32_t gt[2][2] = {};                               // the gate's rows, asked for together with the parts
+         if (warp < 8)
+diff --git a/src/models/glimmer/kernels/attention_wide.cuh b/src/models/glimmer/kernels/attention_wide.cuh
+--- a/src/models/glimmer/kernels/attention_wide.cuh	2026-12-30 14:36:37.863979457 +0000
++++ b/src/models/glimmer/kernels/attention_wide.cuh	2026-12-30 16:26:43.119999244 +0000
+@@ -10,8 +10,7 @@
+ 
+ #ifndef GL_ON_HOST
+ DI void mma_h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {   // c += a [16 rows][16] x b [16][8 columns]
+-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    qe::cuda_compat::mma_fp16(c[0],c[1],c[2],c[3],a[0],a[1],a[2],a[3],b0,b1);
+ }
+ #endif
+ constexpr float UNSEEN = -1e6f;                              // log2 of the weight of a key that the row must not see
+diff --git a/src/models/glimmer/kernels/attention_window.cuh b/src/models/glimmer/kernels/attention_window.cuh
+--- a/src/models/glimmer/kernels/attention_window.cuh	2026-12-30 14:36:37.863979457 +0000
++++ b/src/models/glimmer/kernels/attention_window.cuh	2026-12-30 16:26:43.117803863 +0000
+@@ -19,7 +19,7 @@
+ #ifndef GL_ON_HOST
+ DI bool bar_test(unsigned at, unsigned parity) {
+     uint32_t ok;
+-    asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(at), "r"(parity) : "memory");
++    ok = qe::cuda_compat::barrier_ready(at,parity);
+     return __all_sync(0xffffffffu, ok != 0u);
+ }
+ DI void grid_barrier_nf(unsigned* s, int grid) {            // grid_barrier without its fence (account arms: may read what is not stored yet)
+diff --git a/src/models/glimmer/kernels/format.cuh b/src/models/glimmer/kernels/format.cuh
+--- a/src/models/glimmer/kernels/format.cuh	2026-12-30 14:36:37.864760443 +0000
++++ b/src/models/glimmer/kernels/format.cuh	2026-12-30 16:26:43.117983117 +0000
+@@ -24,16 +24,14 @@
+ #ifndef GL_ON_HOST                             // tests/cuda_host has these for tests on the CPU
+ DI uint4 ld_stream(const uint4* p) {          // read once: not kept in L1
+     uint4 v;
+-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
++    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+     return v;
+ }
+ DI void mma0(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const uint4& m) {   // sums start at m (a register quad: no moves)
+-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};"
+-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
++    c[0]=m.x; c[1]=m.y; c[2]=m.z; c[3]=m.w; qe::cuda_compat::mma_int8<false>(c[0],c[1],c[2],c[3],a[0],a[1],a[2],a[3],b0,b1);
+ }
+ DI void mma(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+-        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    qe::cuda_compat::mma_int8<false>(c[0],c[1],c[2],c[3],a[0],a[1],a[2],a[3],b0,b1);
+ }
+ #endif
+ DI void frag(uint32_t (&a)[4], uint32_t w0, uint32_t w1) {   // row g: q; row g + 8: 16 (q - 8)
+@@ -71,17 +69,17 @@
+ #pragma unroll
+     for (int n = 0; n < NT; n++)
+ #pragma unroll
+-        for (int k = 0; k < 2; k++) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(d), "l"(reinterpret_cast<const char*>(xr[n] + ahead * 16) + t * 16 + k * 128) : "memory");
++        for (int k = 0; k < 2; k++) (void)0;
+ }
+ // and their sums over these columns: line: those of the group, a float a row. One more trip to L2 in every group else, behind the products, and nobody would have asked for it
+ template <int NT> DI void ask_sums(const float* line, void* junk) {
+     const int lane = threadIdx.x & 31;
+-    if (lane < NT) asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(sma(junk) + lane * 4), "l"(line + lane * 8) : "memory");
++    if (lane < NT) (void)0;
+ }
+ #ifndef GL_ON_HOST
+-DI void cp16(unsigned s, const void* g, bool ok = true) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(g), "r"(ok ? 16 : 0) : "memory"); }
+-DI void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+-template <int N> DI void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
++DI void cp16(unsigned s, const void* g, bool ok = true) { qe::cuda_compat::copy_to_shared<16>(s,g,ok?16:0); }
++DI void cp_commit() { asm volatile("" ::: "memory"); }
++template <int N> DI void cp_wait() { asm volatile("" ::: "memory"); }
+ DI uint4 lds4(unsigned s) { uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(s) : "memory"); return v; }
+ DI uint2 lds2(unsigned s) { uint2 v; asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(s) : "memory"); return v; }
+ #endif
+diff --git a/src/models/glimmer/kernels/prefill_chunk.cuh b/src/models/glimmer/kernels/prefill_chunk.cuh
+--- a/src/models/glimmer/kernels/prefill_chunk.cuh	2026-12-30 14:36:37.865760548 +0000
++++ b/src/models/glimmer/kernels/prefill_chunk.cuh	2026-12-30 16:26:43.118503867 +0000
+@@ -37,11 +37,11 @@
+ DI uint4 ldg4(const char* p) { uint4 r; asm("ld.global.nc.v4.b32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p)); return r; }
+ DI uint2 ldg2(const char* p) { uint2 r; asm("ld.global.nc.v2.b32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p)); return r; }
+ // The ring's barriers and flags. ld.volatile: ptxas takes a plain load out of a waiting loop
+-DI void ring_init(unsigned bar) { asm volatile("mbarrier.init.shared.b64 [%0], 256;" ::"r"(bar) : "memory"); }
+-DI void ring_sent(unsigned bar) { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar) : "memory"); }
++DI void ring_init(unsigned bar) { qe::cuda_compat::barrier_init(bar,256); }
++DI void ring_sent(unsigned bar) { qe::cuda_compat::barrier_arrive(bar); }
+ DI uint32_t ring_come(unsigned bar, unsigned parity) {       // one look: a place's copies are there
+     uint32_t ok;
+-    asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory");
++    ok = qe::cuda_compat::barrier_ready(bar,parity);
+     return ok;
+ }
+ DI uint32_t ring_held(unsigned word, unsigned want) {        // one look: is there a warp that has not read the place's last round?
+diff --git a/src/models/glimmer/kernels/prefill_products.cuh b/src/models/glimmer/kernels/prefill_products.cuh
+--- a/src/models/glimmer/kernels/prefill_products.cuh	2026-12-30 14:36:37.865760548 +0000
++++ b/src/models/glimmer/kernels/prefill_products.cuh	2026-12-30 16:26:43.118687932 +0000
+@@ -12,7 +12,7 @@
+     static constexpr int WB = ROWS * 32, ST = WB + TOK * 64;                     // a stage: 64 columns
+     static constexpr int RB = ROWS * 4 + TOK * 4;                                // a group's scales and sums; ring of 4
+     static constexpr int TAIL = 4 * RB + 16 + 16 * 8 + 16;               // + quad of the start value, barriers, unit
+-    static constexpr int S = (101376 - TAIL) / ST > 7 ? 7 : (101376 - TAIL) / ST;
++    static constexpr int S = (65536 - TAIL) / ST > 7 ? 7 : (65536 - TAIL) / ST;
+     static constexpr int SMEM = S * ST + TAIL;
+     static constexpr int PART = TH * MR * NT;                                    // uint4 of a partial unit
+     static_assert(S >= 4, "at least four stages");
+@@ -31,13 +31,13 @@
+     if (tid == 0) {
+         *reinterpret_cast<uint4*>(sm + S * P::ST + 4 * P::RB) = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);
+         for (int i = 0; i < S; i++) {
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + i * 8), "r"(TH) : "memory");
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + (S + i) * 8), "r"(P::W) : "memory");
++            qe::cuda_compat::barrier_init(b0 + i * 8,TH/32);
++            qe::cuda_compat::barrier_init(b0 + (S + i) * 8,P::W);
+         }
+     }
+     auto wait = [&](unsigned bar, unsigned parity) {
+         uint32_t ok;
+-        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
++        do { ok = qe::cuda_compat::barrier_ready(bar,parity); } while (!ok);
+     };
+     // lane parts of the shared-memory addresses, fixed for the whole kernel
+     const unsigned wl = s0 + (rw * MR * 32 + lane) * 16, xl = s0 + P::WB + ((tw * NT * 8 + g) * 4 + t) * 16;
+@@ -77,7 +77,7 @@
+             for (int i = 0; i < NX; i++) { if (NX * TH == P::TOK * 4 || tid + i * TH < P::TOK * 4) cp16(d + P::WB + (tid + i * TH) * 16, xg[i], xok[i]); xg[i] += 64; }
+             if (k == 0) records(gb);
+             if ((k & 3) == 3 && k + 1 < NK) records(gb + (k >> 2) + 1);
+-            asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(b0 + ii * 8) : "memory");
++            __syncwarp(); if (!lane) qe::cuda_compat::barrier_arrive(b0 + ii * 8);
+             if (++ii == S) ii = 0, is++;
+         };
+ #pragma unroll 1
+@@ -110,7 +110,7 @@
+                         mma(c[r][n], a[r][1], v.z, v.w);
+                     }
+                 }
+-                if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
++                if (lane == 0) { unsigned long long z; qe::cuda_compat::barrier_arrive(b0 + (S + ci) * 8); }
+                 if (++ci == S) ci = 0, cs++;
+                 if (k + S - 1 < NK) issue(k + S - 1);
+             }
+diff --git a/src/models/glimmer/kernels/step_round.cuh b/src/models/glimmer/kernels/step_round.cuh
+--- a/src/models/glimmer/kernels/step_round.cuh	2026-12-30 14:36:37.867760759 +0000
++++ b/src/models/glimmer/kernels/step_round.cuh	2026-12-30 16:26:43.119756871 +0000
+@@ -141,8 +141,8 @@
+     if (tid == 0) {
+         *reinterpret_cast<uint4*>(sm + S * P::ST + RD_REC * P::RB) = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);
+         for (int i = 0; i < S && na; i++) {
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + i * 8), "r"(A + nhw * 32) : "memory");
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + (S + i) * 8), "r"(na) : "memory");
++            qe::cuda_compat::barrier_init(b0 + i * 8,A + nhw * 32);
++            qe::cuda_compat::barrier_init(b0 + (S + i) * 8,na);
+         }
+         if (PRO && b == 0)
+             for (int i = 0; i < RD_GATES; i++) if (i != p.word) p.gate[i] = 0;
+@@ -150,7 +150,7 @@
+     __syncthreads();
+     auto wait = [&](unsigned bar, unsigned parity) {
+         uint32_t ok;
+-        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
++        do { ok = qe::cuda_compat::barrier_ready(bar,parity); } while (!ok);
+     };
+     // ---- loader: running sources of this thread, for the round that is being asked for
+     const uint4* wg[MR];
+@@ -229,7 +229,7 @@
+                             else { const int v = (q - nrw) * 4; cp16(e + P::ROWS * 4 + v * 4, x.xs + (size_t)gr * x.ldt + (v < nt ? v : 0)); }
+                         }
+                     }
+-                    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(b0 + hi * 8) : "memory");
++                    qe::cuda_compat::barrier_arrive(b0 + hi * 8);
+                     if (++hi == S) hi = 0, hs++;
+                 }
+             }
+@@ -264,7 +264,7 @@
+                 for (int c = 0; c < CW; c++) if (tid + i * A < P::TOK * 4) cp16(d + P::WB + c * P::TOK * 64 + (tid + i * A) * 16, xg[i] + (cst + c) * 64, xok[i]);
+         if (!nhw && k == 0) records(0);
+         if (!nhw && k % SPG == SPG - 1 && k + 1 < NK) records(k / SPG + 1);
+-        asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(b0 + ii * 8) : "memory");
++        qe::cuda_compat::barrier_arrive(b0 + ii * 8);
+         if (++ii == S) ii = 0, is++;
+     };
+     const uint4 mq = lds4(q0);
+@@ -333,7 +333,7 @@
+                         }
+                     }
+                 }
+-                if (lane == 0) { unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + ci) * 8) : "memory"); }
++                if (lane == 0) { unsigned long long z; qe::cuda_compat::barrier_arrive(b0 + (S + ci) * 8); }
+                 if (++ci == S) ci = 0, cs++;
+                 const long long cc = ck ? clock64() : 0;
+                 if (k + D < NK) issue(k + D);
+diff --git a/src/models/glimmer/kernels/step_stream.cuh b/src/models/glimmer/kernels/step_stream.cuh
+--- a/src/models/glimmer/kernels/step_stream.cuh	2026-12-30 14:36:37.867760759 +0000
++++ b/src/models/glimmer/kernels/step_stream.cuh	2026-12-30 16:26:43.118948181 +0000
+@@ -330,7 +330,7 @@
+     float* const rowf = reinterpret_cast<float*>(sm + UN_FIX - 128);
+     auto wait = [&](unsigned a, unsigned parity) {
+         uint32_t ok;
+-        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(a), "r"(parity) : "memory"); } while (!ok);
++        do { ok = qe::cuda_compat::barrier_ready(a,parity); } while (!ok);
+     };
+     // ---- a row of a job's input, by the first 13 warps of the first T blocks
+     auto row_work = [&]() {
+@@ -379,8 +379,8 @@
+     if (tid == 0)
+ #pragma unroll 1
+         for (int i = 0; i < O.A; i++) {
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + i * 16), "r"(32) : "memory");
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(bar + i * 16 + 8), "r"(O.n) : "memory");
++            qe::cuda_compat::barrier_init(bar + i * 16,32);
++            qe::cuda_compat::barrier_init(bar + i * 16 + 8,O.n);
+         }
+     if (O.sums)
+ #pragma unroll 1
+@@ -504,7 +504,7 @@
+                         o[0] += term(c[a][0], v0, a0), o[1] += term(c[a][1], v1, a0), o[2] += term(c[a][2], v0, a1), o[3] += term(c[a][3], v1, a1);
+                     }
+                     {
+-                        if (lane == 0) { unsigned long long e; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(e) : "r"(bar + slot * 16 + 8) : "memory"); }
++                        if (lane == 0) { unsigned long long e; qe::cuda_compat::barrier_arrive(bar + slot * 16 + 8); }
+                         __syncwarp();
+                         slot += O.c, xa += O.c * O.act, terms++;
+                         if (slot >= O.A) slot -= O.A, round++, xa -= O.A * O.act;
+@@ -625,7 +625,7 @@
+                     cp16(d, s, ok[a]), cp16(d + 512, s + 64, ok[a]), cp16(d + 1024, s + 128, ok[a]), cp16(d + 1536, s + 192, ok[a]);
+                 }
+                 if (lane < NT * 2) cp16(at + NT * 2048 + lane * 16, xs + (size_t)gr * lds);
+-                asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(bar + slot * 16) : "memory");
++                qe::cuda_compat::barrier_arrive(bar + slot * 16);
+                 if (warp == UN_W && fresh) {                 // the scales of the rows, once for all tiles of the SM: thousands of threads that read these few words in device memory queue up at one place of L2
+ #pragma unroll 1
+                     for (int r = lane; r < T; r += 32) reinterpret_cast<float*>(sm + (scale - s0))[r] = a8_scale(__ldcg(J.x.amax + r));
+diff --git a/src/models/glimmer/state.cuh b/src/models/glimmer/state.cuh
+--- a/src/models/glimmer/state.cuh	2026-12-30 14:36:37.870761074 +0000
++++ b/src/models/glimmer/state.cuh	2026-12-30 16:26:43.113371230 +0000
+@@ -338,7 +338,7 @@
+     int halves = HALF_ROWS;                                  // three cards with P2P: steps of up to so many rows run a layer in halves (kernels/step_half.cuh); 0: never. GLIMMER_HALVES
+     int least_sms = 1 << 30, most_sms = 0;                   // of all cards
+     bool streams = false;                                    // several cards with P2P: there is memory for the products behind the attention as one launch (kernels/step_stream.cuh). GLIMMER_ONE
+-    bool streamed(int rows) const { return streams && rows <= std::min(now.one, 32) && rows >= std::max(now.from, 1) && rows <= least_sms; }   // decided once per step, the same on all cards
++    bool streamed(int rows) const { return false && streams && rows <= std::min(now.one, 32) && rows >= std::max(now.from, 1) && rows <= least_sms; }   // decided once per step, the same on all cards
+     int stream_waves(const Card& c, int which, int rows, Wave* w) const;
+     Tune now, was;                                           // now: in use; was: as the start decided it
+     bool halved(int step_rows) const;                        // decided once per step, the same on all cards
+diff --git a/src/models/glimmer/step.cuh b/src/models/glimmer/step.cuh
+--- a/src/models/glimmer/step.cuh	2026-12-30 14:36:37.871761180 +0000
++++ b/src/models/glimmer/step.cuh	2026-12-30 16:26:43.108534119 +0000
+@@ -26,70 +26,8 @@
+ // rows of the step: for a small matrix as many units as SMs, so that none is cut into pieces whose sums have to meet
+ template <int EPI> static void run_product(const Card& c, const Mat& m, const Act& x, void* y, int ldy, float* amax, bool chunk) {
+     const int T = x.T;
+-    if (chunk) {                                             // Tune::chunk
+-        cudaError_t e = cudaSuccess;
+-        const bool taken = launch_chunk<EPI>({m, x, y, ldy, c.sms, c.dev, c.ctr, c.ws, WS_BYTES, amax, c.s}, e);
+-        GL_CK(e);
+-        if (taken) return;
+-    }
+-#define CHUNK(MR, NT, RW, TW) run_chunk<MR, NT, RW, TW, EPI>(c, m, x, y, ldy, amax)
+-    if (T > 64) {                                            // rows in tiles of 128, or narrower ones if fewer are then computed in vain; a tile costs 24 rows more than it has (measured)
+-        auto cost = [&](int w) { return (T + w - 1) / w * (w + 24); };
+-        int w = 128;
+-        for (int t : {112, 96, 80}) if (cost(t) < cost(w)) w = t;
+-        if (m.K == 4096) CHUNK(2, 8, 8, 1);
+-        else if (w == 80) CHUNK(2, 5, 4, 2);
+-        else if (w == 96) CHUNK(2, 6, 4, 2);
+-        else if (w == 112) CHUNK(2, 7, 4, 2);
+-        else CHUNK(2, 8, 4, 2);
+-        return;
+-    }
+-    // a card's part of a matrix in a gathered step: a half, a third. The head's parts are large enough for the rules of the whole
+-    if (EPI == E_GLU && c.several && m.N < 2 * FFN * 3 / 4) {
+-        const bool half = m.N > 2 * FFN * 5 / 12;
+-        if (T <= 16) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-        else if (T <= 24) CHUNK(2, 3, 8, 1);
+-        else if (T <= 32) CHUNK(2, 4, 8, 1);
+-        else if (T <= 48) { if (half) CHUNK(2, 3, 8, 2); else CHUNK(2, 6, 8, 1); }
+-        else if (half) CHUNK(2, 4, 8, 2);
+-        else CHUNK(2, 8, 8, 1);
+-        return;
+-    }
+-    if (EPI == E_BF && c.several && 4 * m.N < 3 * (m.K == HID ? RAW : HID)) {
+-        if (m.K == 4096) {                                    // o
+-            if (T <= 32) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-            else if (T <= 48) CHUNK(1, 3, 6, 2);
+-            else CHUNK(1, 4, 6, 2);
+-        } else if (T <= (m.N > 3000 ? 24 : 16)) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-        else if (T <= 24) CHUNK(1, 3, 8, 1);
+-        else if (T <= 32) CHUNK(1, 4, 8, 1);
+-        else if (T <= 48) CHUNK(1, 6, 8, 1);
+-        else CHUNK(2, 4, 4, 2);
+-        return;
+-    }
+-    if constexpr (EPI == E_GLU || EPI == E_RAW) {             // gate and up, the head: many units
+-        if (T <= 8) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-        else if (T <= 16) CHUNK(2, 2, 8, 1);
+-        else if (T <= 24) CHUNK(2, 3, 8, 1);
+-        else if (T <= 32) CHUNK(2, 2, 8, 2);
+-        else if (T <= 48) CHUNK(2, 3, 8, 2);
+-        else CHUNK(2, 8, 8, 1);
+-    } else if (m.K == FFN) {                                 // down
+-        if (T <= 16) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-        else if (T <= 24) CHUNK(2, 3, 8, 1);
+-        else if (T <= 32) CHUNK(2, 2, 8, 2);
+-        else if (T <= 48) CHUNK(2, 3, 8, 2);
+-        else CHUNK(2, 8, 8, 1);
+-    } else if (m.N > 8000) {                                 // q k v gate
+-        if (T <= 8) run_tiles<EPI>(c, m, x, y, ldy, amax, 2);
+-        else if (T <= 16) CHUNK(1, 2, 8, 1);
+-        else if (T <= 24) run_tiles<EPI>(c, m, x, y, ldy, amax);
+-        else if (T <= 32) CHUNK(1, 4, 8, 1);
+-        else if (T <= 48) CHUNK(1, 6, 8, 1);
+-        else CHUNK(2, 4, 4, 2);
+-    } else if (T <= 32) run_tiles<EPI>(c, m, x, y, ldy, amax);   // o, the drafter's, parts of matrices
+-    else if (m.N > 4096) { if (T <= 48) CHUNK(1, 3, 6, 2); else CHUNK(1, 4, 6, 2); }
+-    else { if (T <= 48) CHUNK(1, 3, 8, 2); else CHUNK(2, 4, 4, 2); }
++    if (T <= 32) run_tiles<EPI>(c,m,x,y,ldy,amax);
++    else run_chunk<2,4,4,2,EPI>(c,m,x,y,ldy,amax);
+ #undef CHUNK
+ }
+ static Order::Use rect(const void* p, size_t bytes, size_t stride, size_t rows, bool write) { return {p, bytes, write, stride, (int)rows}; }
+@@ -109,7 +47,7 @@
+     if (!m.N) return;
+     maybe_late(c);
+     note_product(c, m, x, epi, y, ldy, amax);
+-    if (!c.several && round_product(c.s, c.dev, c.sms, m, x, epi, y, ldy, amax)) return;   // one card, 17 to 32 rows: step_round.cu (GLIMMER_ROUND)
++    if (false && !c.several && round_product(c.s, c.dev, c.sms, m, x, epi, y, ldy, amax)) return;   // one card, 17 to 32 rows: step_round.cu (GLIMMER_ROUND)
+     if (epi == E_GLU) run_product<E_GLU>(c, m, x, y, ldy, amax, now.chunk);
+     else if (epi == E_BF) run_product<E_BF>(c, m, x, y, ldy, amax, now.chunk);
+     else if (epi == E_SUM) run_product<E_SUM>(c, m, x, y, ldy, amax, now.chunk);
+@@ -606,7 +544,7 @@
+         };
+         // a round of one run: its window layers by k_winzero's plan (the table is the same for all of them). Several cards: those with one K/V head, bf16 rows, the gates from x or as
+         // words of card 1 in either order. Fronts are the global layers' affair
+-        if (now.zero && !cut && (cards ? c.nkv == 1 && !st.fronted : dec) && runs.size() == 1 && T <= now.zero && H.wz) {
++        if (false && now.zero && !cut && (cards ? c.nkv == 1 && !st.fronted : dec) && runs.size() == 1 && T <= now.zero && H.wz) {
+             AttRun w = ar[0];
+             w.front = 0;
+             zero = wz_plan(w, runs[0].parent, (int)st.twice.size(), c.slots.at(runs[0].slot).ring.data(), KV_HEADS, c.kv0, c.nkv, HEADS / KV_HEADS, c.sms, zero_rt, zero_ga, *H.wz);
+diff --git a/src/models/glimmer/step_round.cu b/src/models/glimmer/step_round.cu
+--- a/src/models/glimmer/step_round.cu	2026-12-30 14:36:37.871761180 +0000
++++ b/src/models/glimmer/step_round.cu	2026-12-30 16:26:43.111767234 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // The products of a step of 17 to 32 rows on one card, in the forms that won in tools/glimmer/round_bench.cu (bench/results/glimmer/round1_runs.md, R7 and R8):
+ //   o, down      8 tiles a round, a tile on two warps, 256 columns a stage, all loads of a stage in front of its products; at 25 to 32 rows the block's other warps copy the rows' bytes
+ //   first product  8 warps with a tile each, the same otherwise
+diff --git a/src/models/glimmer/vision.cu b/src/models/glimmer/vision.cu
+--- a/src/models/glimmer/vision.cu	2026-12-30 14:36:37.872761285 +0000
++++ b/src/models/glimmer/vision.cu	2026-12-30 16:26:43.113802009 +0000
+@@ -1,3 +1,4 @@
++#include "../../common/kernels/cuda_compat.cuh"
+ // The image tower of Muse Glimmer 1.5 (vision.h): weights, batches, launches.
+ #include "vision_kernels.cuh"
+ 
+diff --git a/src/models/glimmer/vision_kernels.cuh b/src/models/glimmer/vision_kernels.cuh
+--- a/src/models/glimmer/vision_kernels.cuh	2026-12-30 14:36:37.872761285 +0000
++++ b/src/models/glimmer/vision_kernels.cuh	2026-12-30 16:26:43.114071186 +0000
+@@ -48,14 +48,13 @@
+ }
+ struct Range { int q0, nq, a, b; };           // queries q0.. (at most 128) see the patches a..b - 1; nq holds the head << 16
+ 
+-DI void cp16(unsigned s, const void* g, bool ok = true) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(g), "r"(ok ? 16 : 0) : "memory"); }
++DI void cp16(unsigned s, const void* g, bool ok = true) { qe::cuda_compat::copy_to_shared<16>(s,g,ok?16:0); }
+ DI uint4 lds4(unsigned s) { uint4 v; asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(s) : "memory"); return v; }
+ DI uint2 lds2(unsigned s) { uint2 v; asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(s) : "memory"); return v; }
+ DI uint32_t lds1(unsigned s) { uint32_t v; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(s) : "memory"); return v; }
+ DI unsigned sma(const void* p) { return (unsigned)__cvta_generic_to_shared(p); }
+ DI void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
++    qe::cuda_compat::mma_fp16(c[0],c[1],c[2],c[3],a[0],a[1],a[2],a[3],b0,b1);
+ }
+ DI __half2 as_h2(uint32_t v) { return *reinterpret_cast<const __half2*>(&v); }
+ DI uint32_t bits(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }
+@@ -70,19 +69,19 @@
+     unsigned b0; int S;
+     DI void init(int threads, int warps) const {
+         for (int i = 0; i < S; i++) {
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + i * 8), "r"(threads) : "memory");
+-            asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(b0 + (S + i) * 8), "r"(warps) : "memory");
++            qe::cuda_compat::barrier_init(b0 + i * 8,threads);
++            qe::cuda_compat::barrier_init(b0 + (S + i) * 8,warps);
+         }
+     }
+     DI static void wait(unsigned bar, unsigned parity) {
+         uint32_t ok;
+-        do { asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(ok) : "r"(bar), "r"(parity) : "memory"); } while (!ok);
++        do { ok = qe::cuda_compat::barrier_ready(bar,parity); } while (!ok);
+     }
+     DI void wait_empty(int i, int round) const { if (round) wait(b0 + (S + i) * 8, (round - 1) & 1); }
+     DI void wait_full(int i, int round) const { wait(b0 + i * 8, round & 1); }
+-    DI void copied(int i) const { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" ::"r"(b0 + i * 8) : "memory"); }
+-    DI void written(int i) const { [[maybe_unused]] unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + i * 8) : "memory"); }   // plain stores before it
+-    DI void read(int i) const { [[maybe_unused]] unsigned long long z; asm volatile("mbarrier.arrive.shared.b64 %0, [%1];" : "=l"(z) : "r"(b0 + (S + i) * 8) : "memory"); }
++    DI void copied(int i) const { qe::cuda_compat::barrier_arrive(b0 + i * 8); }
++    DI void written(int i) const { [[maybe_unused]] unsigned long long z; qe::cuda_compat::barrier_arrive(b0 + i * 8); }   // plain stores before it
++    DI void read(int i) const { [[maybe_unused]] unsigned long long z; qe::cuda_compat::barrier_arrive(b0 + (S + i) * 8); }
+ };
+ 
+ // ---- products. A block = RW x TW computing warps, each MR tiles of 16 rows x NT groups of 8 patches, and one warp that loads; PER blocks

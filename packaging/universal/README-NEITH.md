@@ -1,4 +1,4 @@
-# QEngine 2.7.3-neith.3 Universal
+# QEngine 2.7.3-neith.4 Universal
 
 Linux x86_64, Python 3.12, CUDA 13-compatible NVIDIA driver. Use a fresh directory. Install the system CUDA 13 libraries required by your model, including cuBLAS and cuBLASLt. Weights are separate. The package is for local checkpoints. The optional Hugging Face Xet transfer client is excluded.
 
@@ -26,3 +26,6 @@ The optional compatibility runtime for older SM75 weights is under legacy-qwen4.
 
 ### neith.3
 On two SM75 devices Muse uses `GLIMMER_TOGETHER=1,gain=4` by default. An explicit environment value takes precedence. Other models and single-card defaults are unchanged. The SM75 attention patch synchronizes warp lanes before the tile-ready signal. The bundled measurements.json describes earlier baseline tests.
+
+### neith.4
+Dual SM75 Muse Glimmer uses the W4A8 prefill kernel, four-warp decode, draft weight prefetch and DFlash2 budget calibration with a Russian whole-word prior. The assistant still requires MUSE_DRAFT or --assistant. Environment overrides take precedence. Set NEITH_FREQ=0 to disable the word prior. No HTTP API or Qwen library changes. Reproduction instructions and attribution are in muse75/neith4 in the archive and packaging/universal/neith4 in the source.

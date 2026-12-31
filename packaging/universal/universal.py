@@ -76,6 +76,11 @@ def main(argv):
         opts += ['--max-ctx','262144','--mtp-k','2','--prefill-chunk','512']
     if sm=='75' and engine=='qglimmer':
         if count == 2:
+            # Dual SM75 Glimmer only. All tuning switches remain overridable.
+            for k, v in dict(NEITH_GEMM=2, NEITH_DSTEP=1, NEITH_VERIFY_LIMIT=15,
+                             NEITH_DRAFT_WARM=96, NEITH_CAL_SCALE=80,
+                             NEITH_CAL_COST=85, NEITH_FREQ=1).items():
+                env.setdefault(k, str(v))
             mode = env.setdefault("GLIMMER_TOGETHER", "1,gain=4")
             print(f"[universal] GLIMMER_TOGETHER={mode}", file=sys.stderr, flush=True)
         if count and count>2:

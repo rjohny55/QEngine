@@ -1,0 +1,14 @@
+--- a/src/models/glimmer/step.cuh
++++ b/src/models/glimmer/step.cuh
+@@ -282,7 +282,10 @@
+     // columns; other units at the first
+     const int idle = cards ? std::max(0, c.sms - rows) : 0;
+     auto part_warm = [&](const Mat& m, int most) {
+-        const int parts = rows <= most ? 4 : 1, kb = std::min(WARM_KB, idle * WARM_BLOCK_KB);
++        // SM75, dual 56-SM peers: overlap weight reads with exchanges for small batches.
++        // Keep the 4500 KiB total cap and the original budget on other paths.
++        const int block_kb = ng == 2 && p2p && c.sms == 56 && rows <= 32 ? 96 : WARM_BLOCK_KB;
++        const int parts = rows <= most ? 4 : 1, kb = std::min(WARM_KB, idle * block_kb);
+         const int tiles = std::min(m.N / 16, kb / (2 * parts)), G = m.K / GRP;
+         return tiles ? Warm{m.w, tiles, parts, G, std::clamp(kb / (2 * parts * tiles), 1, G / parts)} : Warm{};
+     };

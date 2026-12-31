@@ -1,0 +1,10 @@
+--- a/src/models/glimmer/step.cuh
++++ b/src/models/glimmer/step.cuh
+@@ -28,6 +28,7 @@
+ template <int EPI> static void run_product(const Card& c, const Mat& m, const Act& x, void* y, int ldy, float* amax, bool chunk) {
+     const int T = x.T;
+     if (T <= 32) run_tiles<EPI>(c,m,x,y,ldy,amax);
++    else if (T >= 128) { static thread_local bool seen = false; if (!seen) { fprintf(stderr, "[wide] first T=%d EPI=%d GPU=%d\n", T, EPI, c.dev); seen = true; } run_chunk<2,4,4,4,EPI>(c,m,x,y,ldy,amax); }
+     else run_chunk<2,4,4,2,EPI>(c,m,x,y,ldy,amax);
+ #undef CHUNK
+ }

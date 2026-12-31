@@ -1,0 +1,65 @@
+--- a/src/models/glimmer/capi_srv.cpp
++++ b/src/models/glimmer/capi_srv.cpp
+@@ -657,6 +657,17 @@
+     struct Take { std::vector<int> ids, parent; int deepest = 1, copies = 0, places = DRAFTS; };
+     std::vector<Take> in(slots.size());
+     std::vector<DraftTree> trees;
++    // Private storage survives until verification. Never modify target logits.
++    std::unique_ptr<Choices> calibrated;
++    static const int scale100 = [] {
++        const char* v=getenv("NEITH_CAL_SCALE");
++        return v ? std::clamp(atoi(v),50,180) : 100;
++    }();
++    static const int cost = [] {
++        const char* v=getenv("NEITH_CAL_COST");
++        return v ? std::clamp(atoi(v),0,100) : 0;
++    }();
++    bool low_yield=false;
+     std::vector<int> tree(slots.size(), -1);
+     trees.reserve(slots.size());
+     const int per = GRAPH_ROWS / std::max(1, (int)slots.size()), most = std::min(TREE_MOST, 1 + TREE_BRANCHES / std::max(1, (int)slots.size()));
+@@ -674,7 +685,23 @@
+             // one chain where rows count on those before them (penalties, a caller that reads their logits), and where the rows' key segments change
+             const bool alike = seg_tiles(true, c.done) == seg_tiles(true, c.done + room), near = alike || seg_tiles(true, c.done) == seg_tiles(true, c.done + DRAFTS);
+             const bool one = r.presence != 0.f || r.frequency != 0.f || r.capture || !near;
+-            in[i].places = r.said[0].places, tree[i] = (int)trees.size(), trees.emplace_back(r.said[0], heat(r.smp), r.smp.seed, c.done, alike || one ? room : std::min(room, DRAFTS), one ? 1 : most, r.copy.data(), (int)r.copy.size());
++            const Choices* cand=&r.said[0];
++            low_yield=(scale100!=100 || cost) && slots.size()==1 && e_.cards()==2 && !one &&
++                r.steps>=12 && heat(r.smp)==0 && !r.capture && !r.constrained && r.copy.empty() &&
++                cand->places>0 && (r.accepted+r.found)<1.65*r.steps;
++            if(low_yield) {
++                static thread_local int reports=0;
++                if(reports++==0) fprintf(stderr,"[calibrate] scale100=%d cost=%d\n",scale100,cost);
++                if(scale100!=100){
++                    calibrated=std::make_unique<Choices>(*cand);
++                    const float factor=scale100*0.01f;
++                    for(auto& q:calibrated->first) q*=factor;
++                    for(int j=0;j<cand->places-1;j++)
++                        for(auto& branch:calibrated->next[j]) for(auto& q:branch) q*=factor;
++                    cand=calibrated.get();
++                }
++            }
++            in[i].places = cand->places, tree[i] = (int)trees.size(), trees.emplace_back(*cand, heat(r.smp), r.smp.seed, c.done, alike || one ? room : std::min(room, DRAFTS), one ? 1 : most, r.copy.data(), (int)r.copy.size());
+         }
+         used += (int)d.size(), depth += c.done / 1000. / slots.size();
+     }
+@@ -699,7 +726,18 @@
+         for (size_t i = 0; i < slots.size(); i++) each.push_back({tree[i] >= 0 ? &trees[tree[i]] : nullptr, reply(slots[i]).c->done / 1000., (int)in[i].ids.size()});
+         const StepPrice& table = step_table(e_.cards(), together.old, (int)slots.size());
+         if (together.learn) learned_.start(table);
+-        planned = grow_together(each, limit, rate_.at((int)slots.size()), together.learn ? learned_.price(table) : table, together, together.learn ? learned_.nudge() : 0);
++        if(low_yield && cost && !together.learn && tree[0]>=0) {
++            // Search prefixes of the tree, maximizing expected tokens per penalized step cost.
++            auto& tr=trees[tree[0]];
++            int keep=0;
++            double expected=1.,best=0;
++            for(int n=1;n<limit && tr.next()>0.f;n++){
++                expected+=tr.next(); tr.take();
++                const double ms=20.85 + cost*0.01*(n+1) + (n>=8 ? 0.45 : 0.) + 0.001*depth*std::max(n+1,12);
++                if(n<=3 || expected/ms>best) best=expected/ms,keep=n;
++            }
++            while((int)tr.nodes.size()>keep) tr.nodes.pop_back();
++        } else planned = grow_together(each, limit, rate_.at((int)slots.size()), together.learn ? learned_.price(table) : table, together, together.learn ? learned_.nudge() : 0);
+     } else grow_trees(all, used, limit, (int)slots.size(), depth, step_table(e_.cards(), together.old, (int)slots.size()));
+     for (size_t i = 0; i < slots.size(); i++) {
+         Reply& r = reply(slots[i]);

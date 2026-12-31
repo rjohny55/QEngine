@@ -1,0 +1,32 @@
+--- a/src/models/glimmer/capi_srv.cpp
++++ b/src/models/glimmer/capi_srv.cpp
+@@ -698,6 +698,29 @@
+                     for(auto& q:calibrated->first) q*=factor;
+                     for(int j=0;j<cand->places-1;j++)
+                         for(auto& branch:calibrated->next[j]) for(auto& q:branch) q*=factor;
++                    static const int mode=getenv("NEITH_FREQ") ? atoi(getenv("NEITH_FREQ")) : 0;
++                    if(mode){
++#include "freq.inc"
++                        static thread_local int steps=0,hits=0;
++                        for(int j=0;j<std::min(5,cand->places);j++){
++                            for(int b=0;b<CANDS;b++){
++                                int id=cand->id[j][b];
++                                if(id<0 || id>=VOCAB)continue;
++                                float add=((mode&1?whole[id]:0)+(mode&2?ending[id]:0))*.004f;
++                                auto bonus=[&](int prev){
++                                    if(!(mode&4)||prev<0)return 0.f;
++                                    auto key=prev*262144LL+id;
++                                    auto found=std::lower_bound(std::begin(pairs),std::end(pairs),key,[](auto x,long long y){return x.first<y;});
++                                    if(found==std::end(pairs)||found->first!=key)return 0.f;
++                                    hits++;
++                                    return found->second*.009f;
++                                };
++                                if(j==0)calibrated->first[b]+=add+bonus(c.ids.back());
++                                else for(int h=0;h<CANDS;h++)calibrated->next[j-1][h][b]+=add+bonus(cand->id[j-1][h]);
++                            }
++                        }
++                        if(++steps%200==0)fprintf(stderr,"[freq] mode=%d steps=%d pairs=%d\n",mode,steps,hits);
++                    }
+                     cand=calibrated.get();
+                 }
+             }

@@ -1,0 +1,40 @@
+--- a/src/models/glimmer/vision_kernels.cuh
++++ b/src/models/glimmer/vision_kernels.cuh
+@@ -93,8 +93,9 @@
+     static constexpr int MR = MR_, NT = NT_, RW = RW_, TW = TW_, PER = PER_, W = RW * TW, ROWS = RW * MR * 16, TOK = TW * NT * 8, TH = (W + 1) * 32, PART = W * 32 * MR * NT;   // PART: float4 of a piece
+ };
+ template <int WT> struct ShapeOf { using type = Shape<2, 8, 4, 2, 1>; };
++template <> struct ShapeOf<W_F16> { using type = Shape<2, 8, 4, 1, 1>; }; // SM75: keep two stages with 64 patch rows
+ template <int WT, class P> constexpr int m_stage() { return P::RW * P::MR * tile_bytes(WT) + P::TOK * 128; }
+-template <int WT, class P> constexpr int m_ring() { return (102400 / P::PER) / (m_stage<WT, P>() + 32) > 4 ? 4 : (102400 / P::PER) / (m_stage<WT, P>() + 32); }
++template <int WT, class P> constexpr int m_ring() { return (65536 / P::PER) / (m_stage<WT, P>() + 32) > 4 ? 4 : (65536 / P::PER) / (m_stage<WT, P>() + 32); }
+ template <int WT, class P> constexpr int m_smem() { return m_ring<WT, P>() * (m_stage<WT, P>() + 32); }
+ 
+ // the scales a lane needs of a tile's 64 columns: of rows g and g + 8, each twice in a register pair of halves
+@@ -218,7 +219,7 @@
+                     for (int r = 0; r < MR; r++) mma(c[r][n], a[r], v.x, v.y);
+                 }
+             }
+-            if (lane == 0) ring.read(ci);
++            __syncwarp(); if (lane == 0) ring.read(ci);
+             if (++ci == S) ci = 0, cs++;
+         } while (!head.y);
+         const Unit old = unit_of((int)head.x);
+@@ -338,7 +339,7 @@
+ 
+ // ---- attention: a unit = up to 128 queries of a head, 16 per warp, against the patches [a, b), read in strips of 64.
+ // Queries come multiplied by log2(e) / sqrt(96): the weight of a score s is 2^s
+-constexpr int A_TH = 256, A_ST = 24576, A_S = 4, A_SMEM = A_S * A_ST + A_S * 16;
++constexpr int A_TH = 256, A_ST = 24576, A_S = 2, A_SMEM = A_S * A_ST + A_S * 16;
+ __global__ void __launch_bounds__(A_TH, 1) k_attn(const f16* __restrict__ q, const f16* __restrict__ k, const f16* __restrict__ v, f16* __restrict__ out, int first, const Range* __restrict__ units, int total, int grid, unsigned* __restrict__ ctr) {
+     extern __shared__ __align__(128) char sm[];
+     __shared__ int s_u;
+@@ -436,7 +437,7 @@
+                     mma(o[d], p[0], x.x, x.y), mma(o[d], p[1], x.z, x.w), mma(o[d], p[2], y.x, y.y), mma(o[d], p[3], y.z, y.w);
+                 }
+             }
+-            if (lane == 0) ring.read(ci);
++            __syncwarp(); if (lane == 0) ring.read(ci);
+             if (++ci == A_S) ci = 0, cs++;
+             if (st + A_S - 1 < NS) issue();
+         }

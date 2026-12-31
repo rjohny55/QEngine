@@ -2,7 +2,7 @@ import os,sys,ctypes,json,subprocess,tempfile,hashlib
 from pathlib import Path
 root=Path.cwd()
 manifest=json.loads(Path('manifest.json').read_text())
-assert Path('VERSION').read_text().strip()==manifest['version']=='2.7.3-neith.3'
+assert Path('VERSION').read_text().strip()==manifest['version']=='2.7.3-neith.4'
 for name,h in manifest['libraries'].items():
  p=root/name
  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==h

@@ -1,0 +1,30 @@
+--- a/src/models/glimmer/capi_srv.cpp
++++ b/src/models/glimmer/capi_srv.cpp
+@@ -682,13 +682,25 @@
+     for (DraftTree& t : trees) all.push_back(&t);
+     Planned planned;
+     const bool tg = together.uses(e_.cards(), (int)slots.size(), depth);
++    static const int cap = [] {
++        const char* v = getenv("NEITH_VERIFY_LIMIT");
++        if (v && std::string(v) == "7") return 7;
++        if (v && std::string(v) == "15") return 15;
++        return 0;
++    }();
++    const int limit = cap && slots.size() == 1 && e_.cards() == 2 ? std::min(int(GRAPH_ROWS), 1 + cap) : GRAPH_ROWS;
++    static thread_local bool reported = false;
++    if (!reported && limit != GRAPH_ROWS) {
++        fprintf(stderr, "[verify] limit=%d together=%d\n", limit-1, int(tg));
++        reported = true;
++    }
+     if (tg) {                                                 // every conversation with its own history (drafter_tree.h)
+         std::vector<TreeOf> each;
+         for (size_t i = 0; i < slots.size(); i++) each.push_back({tree[i] >= 0 ? &trees[tree[i]] : nullptr, reply(slots[i]).c->done / 1000., (int)in[i].ids.size()});
+         const StepPrice& table = step_table(e_.cards(), together.old, (int)slots.size());
+         if (together.learn) learned_.start(table);
+-        planned = grow_together(each, GRAPH_ROWS, rate_.at((int)slots.size()), together.learn ? learned_.price(table) : table, together, together.learn ? learned_.nudge() : 0);
+-    } else grow_trees(all, used, GRAPH_ROWS, (int)slots.size(), depth, step_table(e_.cards(), together.old, (int)slots.size()));
++        planned = grow_together(each, limit, rate_.at((int)slots.size()), together.learn ? learned_.price(table) : table, together, together.learn ? learned_.nudge() : 0);
++    } else grow_trees(all, used, limit, (int)slots.size(), depth, step_table(e_.cards(), together.old, (int)slots.size()));
+     for (size_t i = 0; i < slots.size(); i++) {
+         Reply& r = reply(slots[i]);
+         Conv& c = *r.c;

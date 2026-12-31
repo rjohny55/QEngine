@@ -1,0 +1,51 @@
+--- a/src/models/glimmer/drafter.cuh
++++ b/src/models/glimmer/drafter.cuh
+@@ -148,7 +148,13 @@
+     if (hn) {
+         product(c, d.basis, x, E_BF, d.low, SCREEN_RANK, nullptr);
+         k_low8<<<T, SCREEN_RANK / 4, 0, c.s>>>(d.low, d.low8);
+-        product(c, d.screen, act_of(d.low8, T), E_RAW, z + h0, VOCAB, nullptr);
++        // The 768-column screen has exactly three groups. No fourth warp is needed.
++        static const int sw = getenv("NEITH_SCREEN_WARPS") ? atoi(getenv("NEITH_SCREEN_WARPS")) : 0;
++        if ((sw==1 || sw==3) && ng==2 && T<=16 && d.screen.K==768 && !order) {
++            static thread_local bool seen=false;
++            if(!seen) fprintf(stderr,"[screen] card=%d T=%d warps=%d K=%d\n",c.dev,T,sw,d.screen.K),seen=true;
++            run_tiles<E_RAW>(c,d.screen,act_of(d.low8,T),z+h0,VOCAB,nullptr,sw);
++        } else product(c, d.screen, act_of(d.low8, T), E_RAW, z + h0, VOCAB, nullptr);
+     }
+     maybe_late(c);
+     if (now.dpick > 0) {                                     // all SMs read the scores; the list comes from the maxima
+@@ -347,6 +353,15 @@
+         const Int8Rows& q = d.q8;
+         auto act8 = [&](const int8_t* p, const float* s, const float* am) { return Act{p, s, R, nullptr, am, T}; };
+         auto rows = [&](int kind, int l, const int* at) { maybe_late(c); k_gather_rows<<<g, N_TH, 0, c.s>>>(d.y, T, link(c, kind, l, at, true)); };   // whole rows of a product: the convolutions also read the row before
++        // Read the first weight groups during the draft attention / FFN exchanges.
++        static const int budget = getenv("NEITH_DRAFT_WARM") ? std::clamp(atoi(getenv("NEITH_DRAFT_WARM")),0,96) : 0;
++        const int spare = budget && ng==2 && p2p && c.sms==56 && T<=16 && !order ? c.sms-T : 0;
++        auto pre=[&](const Mat& m){
++            const int tiles=std::min(m.N/16,spare*budget/8), G=m.K/GRP;
++            return tiles && G>=4 ? Warm{m.w,tiles,4,G,std::clamp(spare*budget/(tiles*8),1,G/4)} : Warm{};
++        };
++        static thread_local bool seen=false;
++        if(spare && !seen) fprintf(stderr,"[draft-warm] card=%d T=%d spare=%d kb=%d\n",c.dev,T,spare,budget),seen=true;
+         k_embed<<<g, N_TH, 0, c.s>>>(e, D.ids, T, c.final_norm, d.h, q);
+         k_rope<<<T, 32, 0, c.s>>>(D.tok, c.inv, c.rope, T);
+         const bf16 *y = nullptr, *base = nullptr;            // output of the sublayer before, its output convolution
+@@ -359,7 +374,7 @@
+             product(c, L.qkv, act_of(q, T), E_BF, c.raw, L.qkv.N, nullptr);
+             draft_attend(c, l, c.raw, false, D, D.off[0], D.tok, !cards);
+             maybe_late(c);
+-            if (cards) k_quant_rows<<<T, 256, 0, c.s>>>(c.ao, 4096, link(c, X_ATT, l, heads, true), c.ao8, c.ao_s, R, c.amax_o);
++            if (cards) k_quant_rows<<<T+spare, 256, 0, c.s>>>(c.ao, 4096, link(c, X_ATT, l, heads, true), c.ao8, c.ao_s, R, c.amax_o,T,pre(L.o));
+             product(c, L.o, act8(c.ao8, c.ao_s, c.amax_o), E_BF, d.y + oc, HID, nullptr);
+             if (cards) rows(X_O, l, shares.o);
+             k_sub_in<<<g, N_TH, 0, c.s>>>(d.y, d.dyn, L.aconv + 2 * HID, d.h, T, B, L.post, d.x, q);
+@@ -367,7 +382,7 @@
+             k_conv_in<<<g, N_TH, 0, c.s>>>(d.x, d.dyn, L.mconv, T, B, q, c.amax_f);
+             product(c, L.glu, act_of(q, T), E_GLU, c.ffn + gc, FFN, c.amax_f);
+             maybe_late(c);
+-            if (cards) k_quant8<<<T, 416, 0, c.s>>>(c.ffn, FFN, link(c, X_FFN, l, shares.glu, true), link(c, X_TOP, l, nullptr, true), c.ffn8, c.ffn_s, R, c.amax_f, T, Warm{});
++            if (cards) k_quant8<<<T+spare, 416, 0, c.s>>>(c.ffn, FFN, link(c, X_FFN, l, shares.glu, true), link(c, X_TOP, l, nullptr, true), c.ffn8, c.ffn_s, R, c.amax_f, T, pre(L.down));
+             else if (T <= rows_cols) k_quant_cols<1><<<T * (FFN / 512), 32, 0, c.s>>>(c.ffn, FFN, c.ffn8, c.ffn_s, R, c.amax_f, T);   // as in block (GLIMMER_ROWS)
+             else k_quant<true><<<T, 416, 0, c.s>>>(c.ffn, FFN, c.ffn8, c.ffn_s, R, c.amax_f, nullptr);
+             product(c, L.down, act8(c.ffn8, c.ffn_s, c.amax_f), E_BF, d.y + dc, HID, nullptr);

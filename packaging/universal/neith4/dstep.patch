@@ -1,0 +1,118 @@
+--- a/src/models/glimmer/kernels/step_products.cuh
++++ b/src/models/glimmer/kernels/step_products.cuh
+@@ -266,6 +266,92 @@
+         }
+     if (threadIdx.x == 0) clock_event(0, x.T);
+ }
++// SM75: fixed four-warp reduction for partial and full batches up to 16.
++template <int NT, int EPI, bool CACHE> __global__ void __launch_bounds__(128) k_dstep(const __grid_constant__ Mat m, const __grid_constant__ Act x, void* __restrict__ y, int ldy, float* __restrict__ amax_out) {
++    clock_start();
++    __shared__ uint4 part[3][NT][32];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = 4, tile = blockIdx.x;
++    const int g = lane >> 2, t = lane & 3, G = m.K / GRP;
++    const int gb = warp * G / nw, ge = (warp + 1) * G / nw;
++    const uint4* wp = m.w + ((size_t)tile * G + gb) * 128 + lane;    // 4 chunks x 32 lanes per group
++    const uint2* sp = m.sc + ((size_t)tile * G + gb) * 8 + g;
++    const uint4* xr[NT];
++#pragma unroll
++    for (int n = 0; n < NT; n++) xr[n] = reinterpret_cast<const uint4*>(x.q + (size_t)(8 * n + g < x.T ? 8 * n + g : 0) * m.K) + gb * 16 + t;
++    const float* xs = x.xs + (size_t)gb * x.ldt + 2 * t;
++    uint32_t f[NT][4];
++#pragma unroll
++    for (int n = 0; n < NT; n++) f[n][0] = f[n][1] = f[n][2] = f[n][3] = sum_start(ge - gb);
++    uint4 w[4], nx[4];                                               // this group, the next one in flight
++    uint2 s, ns = make_uint2(0, 0);
++#pragma unroll
++    for (int c = 0; c < 4; c++) nx[c] = gb < ge ? __ldcs(wp + c * 32) : make_uint4(0, 0, 0, 0);
++    if (gb < ge) ns = CACHE ? __ldg(sp) : *sp;
++    const uint4 mq = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);
++    for (int i = gb; i < ge; i++) {
++#pragma unroll
++        for (int c = 0; c < 4; c++) w[c] = nx[c];
++        s = ns;
++        wp += 128, sp += 8;
++        if (i + 1 < ge) {
++#pragma unroll
++            for (int c = 0; c < 4; c++) nx[c] = __ldcs(wp + c * 32);
++            ns = CACHE ? __ldg(sp) : *sp;
++        }
++        uint32_t c4[NT][4];
++#pragma unroll
++        for (int c = 0; c < 4; c++) {
++            uint32_t a[4], b[4];
++            frag(a, w[c].x, w[c].y), frag(b, w[c].z, w[c].w);
++#pragma unroll
++            for (int n = 0; n < NT; n++) {
++                const uint4 v = CACHE ? __ldg(xr[n]+c*4) : xr[n][c*4];
++                if (c == 0) mma0(c4[n], a, v.x, v.y, mq); else mma(c4[n], a, v.x, v.y);
++                mma(c4[n], b, v.z, v.w);
++            }
++        }
++        const Sc a = sc_lo(s.x), h = sc_hi(s.y);
++#pragma unroll
++        for (int n = 0; n < NT; n++) {
++            const float2 u = *reinterpret_cast<const float2*>(xs + n * 8);
++            f[n][0] += term(c4[n][0], u.x, a), f[n][1] += term(c4[n][1], u.y, a), f[n][2] += term(c4[n][2], u.x, h), f[n][3] += term(c4[n][3], u.y, h);
++            xr[n] += 16;
++        }
++        xs += x.ldt;
++    }
++    if (nw > 1) {
++        if (warp)
++#pragma unroll
++            for (int n = 0; n < NT; n++) part[warp-1][n][lane] = make_uint4(f[n][0], f[n][1], f[n][2], f[n][3]);
++        __syncthreads();
++        if (warp) return;
++#pragma unroll
++        for (int q = 1; q < nw; q++)
++#pragma unroll
++            for (int n = 0; n < NT; n++) { const uint4 p = part[q-1][n][lane]; f[n][0] += p.x, f[n][1] += p.y, f[n][2] += p.z, f[n][3] += p.w; }
++    }
++    const float g0 = m.grid[tile * 16 + g], g1 = m.grid[tile * 16 + g + 8];
++#pragma unroll
++    for (int n = 0; n < NT; n++)
++#pragma unroll
++        for (int e = 0; e < 2; e++) {
++            const int tok = 8 * n + 2 * t + e;
++            float mv = 0.f;
++            if (tok < x.T) {
++                const float z = a8_scale(x.amax[tok]), p = sum_out(f[n][e], g0, z), q = sum_out(f[n][2 + e], g1, z);
++                if (EPI == E_GLU) { const bf16 v = __float2bfloat16(silu(p) * q); reinterpret_cast<bf16*>(y)[(size_t)tok * ldy + tile * 8 + g] = v; mv = fabsf(__bfloat162float(v)); }
++                else if (EPI == E_SUM) reinterpret_cast<bf16*>(y)[(size_t)tok * ldy + tile * 8 + g] = __float2bfloat16(p + q);
++                    else if (EPI == E_BF) { bf16* o = reinterpret_cast<bf16*>(y) + (size_t)tok * ldy + tile * 16 + g; o[0] = __float2bfloat16(p), o[8] = __float2bfloat16(q); }
++                else { float* o = reinterpret_cast<float*>(y) + (size_t)tok * ldy + tile * 16 + g; o[0] = p, o[8] = q; }
++            }
++            if (EPI == E_GLU) {
++#pragma unroll
++                for (int o = 4; o < 32; o <<= 1) mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, o));
++                if (g == 0 && tok < x.T) raise(amax_out + tok, mv);
++            }
++        }
++    if (threadIdx.x == 0) clock_event(0, x.T);
++}
+ // SM75: exactly 8 live rows and 4 warps. Warp zero reduces three partials.
+ template <int EPI> __global__ void __launch_bounds__(128) k_verify_8x4(const __grid_constant__ Mat m, const __grid_constant__ Act x, void* __restrict__ y, int ldy, float* __restrict__ amax_out) {
+     constexpr int NT=1;
+--- a/src/models/glimmer/step.cuh
++++ b/src/models/glimmer/step.cuh
+@@ -12,6 +12,20 @@
+ template <int EPI> static void run_tiles(const Card& c, const Mat& m, const Act& x, void* y, int ldy, float* amax, int warps = 4) {   // up to 32 rows
+     const int nt = (x.T + 7) / 8;
+     auto go = [&](auto* k) { k<<<m.N / 16, warps * 32, 0, c.s>>>(m, x, y, ldy, amax); };
++    static const int mode = getenv("NEITH_DSTEP") ? atoi(getenv("NEITH_DSTEP")) : 0;
++    if (mode && nt <= 2 && warps == 4 && (x.T != 8 || mode == 2)) {
++        static thread_local unsigned seen = 0;
++        if (!(seen & (1u << x.T))) {
++            seen |= 1u << x.T;
++            fprintf(stderr,"[dstep] gpu=%d mode=%d T=%d epi=%d N=%d K=%d\n",c.dev,mode,x.T,EPI,m.N,m.K);
++        }
++        if (mode == 2) {
++            if(nt==1) go(k_dstep<1,EPI,true>); else go(k_dstep<2,EPI,true>);
++        } else {
++            if(nt==1) go(k_dstep<1,EPI,false>); else go(k_dstep<2,EPI,false>);
++        }
++        return;
++    }
+     if (x.T == 8 && warps == 4) go(k_verify_8x4<EPI>);
+     else if (nt == 1) go(k_verify_t<1, EPI>); else if (nt == 2) go(k_verify_t<2, EPI>); else if (nt == 3) go(k_verify_t<3, EPI>); else go(k_verify_t<4, EPI>);
+ }

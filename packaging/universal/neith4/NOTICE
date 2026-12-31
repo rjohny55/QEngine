@@ -1,0 +1,5 @@
+weicj/vLLM-2080Ti-Definitive, commit 53b10eed690d8fbeb93bd8284996870bbf3e6088
+Apache-2.0, see LICENSE-weicj. w4a8.cu and w4a8_kernel.h are upstream sources.
+direct.cu adapts the tile schedule for native QEngine layouts, scales, reduction and fused epilogues.
+original.cu bridges the layouts. QEngine by Krzysztof Jagus (LICENSE-QEngine).
+Experimental binaries are for SM75 only. Model weights and server not included.
